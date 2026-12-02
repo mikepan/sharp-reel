@@ -30,6 +30,7 @@ class Shot:
     whip_blur: int = 0            # temporal smear frames on the tail; 0 = off
 
     # --- output ------------------------------------------------------------
+    render_depth: bool = False    # also write a colourised .depth.mp4 companion
     canvas: str = "1920x1080"     # playlist canvas (letterboxed, never cropped)
     xfade_frames: int = 7         # crossfade between clips in the playlist
     label: bool = True            # burn the clip name into the playlist

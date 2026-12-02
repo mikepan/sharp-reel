@@ -85,6 +85,7 @@ flag on the scripts that use it. Print them with
 | variable | default | effect |
 |---|---|---|
 | `canvas` | 1920x1080 | playlist canvas; clips are letterboxed, never cropped |
+| `render_depth` | False | also write a colourised `.depth.mp4` (costs ~6× the colour render) |
 | `xfade_frames` | 7 | crossfade between clips; `0`-ish reads as a hard cut |
 | `label` | True | burns the clip name into the playlist |
 | `crf` | 18 | x264 quality (lower = better/bigger) |
@@ -98,7 +99,12 @@ flag on the scripts that use it. Print them with
 | `--background` | render | `black`, `white`, `random_color`, `random_pixel` |
 | `--color-space` | render | `linearRGB` / `sRGB`; defaults to the `.ply` metadata |
 | `--eps` | render | splat low-pass filter; larger = softer, fewer needle artifacts |
-| `--no-depth` | render | skip the `.depth.mp4` companion |
+| `--depth` | render | also write the colourised `.depth.mp4` companion (off by default) |
+
+Writing a `.depth.mp4` costs ~0.2 s per frame (matplotlib `turbo` colormap over the
+full-resolution depth buffer, then a second encode) versus ~0.03 s for the colour
+stream, so a 90-frame clip is ~7 s colour-only and ~25 s with depth. Turn it on only
+when you actually need per-pixel depth.
 
 ## Practical limits
 

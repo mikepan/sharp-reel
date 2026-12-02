@@ -63,7 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="defaults to the .ply metadata")
     r.add_argument("--eps", type=float, default=1e-2,
                    help="splat low-pass filter; larger = softer, fewer needles")
-    r.add_argument("--no-depth", action="store_true", help="skip the .depth.mp4 companion")
+    r.add_argument("--depth", dest="render_depth", action="store_true", default=DEFAULTS.render_depth,
+                   help="also write a colourised .depth.mp4 companion (off by default: "
+                        "it costs ~6x more than the colour render)")
     return p
 
 
@@ -129,7 +131,7 @@ def main() -> int:
             low_pass_filter_eps=args.eps,
         )
         out_path = args.output_path / f"{ply.stem}.mp4"
-        writer = io.VideoWriter(out_path, fps=shot.fps, render_depth=not args.no_depth)
+        writer = io.VideoWriter(out_path, fps=shot.fps, render_depth=args.render_depth)
         g = gaussians.to(device)
         whip_start = shot.steps - shot.whip_frames
         recent: deque[torch.Tensor] = deque(maxlen=max(2, shot.whip_blur))
