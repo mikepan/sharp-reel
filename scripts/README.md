@@ -20,6 +20,10 @@ uv run python scripts/setup_windows_cuda.py    # one-time gsplat CUDA build
 uv run python scripts/pipeline.py              # predict -> render -> playlist -> plots
 ```
 
+Outputs are pruned to match `input/` on every run — clips or `.ply` files left over
+from a previous image set are deleted first, so they can't leak into a playlist.
+`.depth.mp4` companions are dropped when `render_depth` is off.
+
 Useful variants:
 
 ```powershell

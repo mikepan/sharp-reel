@@ -55,6 +55,36 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True, cwd=ROOT)
 
 
+def input_stems() -> set[str]:
+    """Names of the images currently in input/ — the only outputs worth keeping."""
+    if not INPUT.exists():
+        return set()
+    return {p.stem for p in INPUT.iterdir() if p.is_file()}
+
+
+def prune_stale(directory: Path, keep: set[str]) -> None:
+    """Remove outputs from a previous input set so they can't leak into playlists."""
+    if not directory.exists() or not keep:
+        return
+    removed = 0
+    for f in sorted(directory.iterdir()):
+        if f.is_file() and not any(f.name.startswith(f"{stem}.") for stem in keep):
+            print(f"  pruning stale {f.name}")
+            f.unlink()
+            removed += 1
+    if removed:
+        print(f"  ({removed} stale file(s) removed from {directory.name})")
+
+
+def drop_depth_files(directory: Path) -> None:
+    """Delete .depth.mp4 companions when depth output is off (they may predate the default)."""
+    if not directory.exists():
+        return
+    for f in sorted(directory.glob("*.depth.mp4")):
+        print(f"  dropping depth companion {f.name}")
+        f.unlink()
+
+
 def main() -> int:
     args = build_parser().parse_args()
     py = sys.executable
@@ -68,13 +98,21 @@ def main() -> int:
         "--max-disparity", str(args.max_disparity),
     ]
 
+    expected = input_stems()
+
     if not args.plot_only and not args.skip_predict:
         # resolve the console script next to the running interpreter, so PATH doesn't matter
         sharp_bin = Path(sys.executable).with_name("sharp.exe" if sys.platform == "win32" else "sharp")
         run([str(sharp_bin), "predict", "-i", str(INPUT), "-o", str(PLY_DIR), "--no-render"])
+        prune_stale(PLY_DIR, expected)
 
     if not args.plot_only and not args.skip_render:
         for track in TRACKS:
+            # drop clips left over from a previous (different) input set, otherwise
+            # they leak into the playlist
+            prune_stale(TRACK_DIR / track, expected)
+            if not DEFAULTS.render_depth:
+                drop_depth_files(TRACK_DIR / track)
             run([py, str(SCRIPTS / "render_ply.py"), "-i", str(PLY_DIR),
                  "-o", str(TRACK_DIR / track), "--trajectory", f"track_{track}", *motion])
 
