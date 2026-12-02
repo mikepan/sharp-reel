@@ -1,53 +1,11 @@
-From 0f130b13796bc3375b2deb84f5bc5de7f01c750c Mon Sep 17 00:00:00 2001
-From: ml-sharp <ml-sharp@local>
-Date: Tue, 1 Dec 2026 16:08:22 -0800
-Subject: [PATCH] Add orbital track pipeline, Windows/CUDA setup, and 7.7x
- faster inference path
-
-- scripts/: orbital camera path (arc + smooth speed ramp), renderer, playlist
-  builder, path plots/animation, profiling, Windows CUDA setup, pipeline entry
-- sharp.utils.gaussians: GPU float32 chunked SVD + structured-array PLY writer
-- sharp.utils.linalg: vectorised quaternion conversion (no scipy round-trip)
-- sharp.cli: dedupe image discovery, fix dotted-filename output collisions,
-  VideoWriter depth-writer init
-- pyproject: requires-python, CUDA 13.2 torch index, all entry point
----
- .gitignore                    |    4 +
- WINDOWS.md                    |   64 ++
- pyproject.toml                |   13 +
- scripts/README.md             |  149 ++++
- scripts/animate_path.py       |  155 ++++
- scripts/camera_config.py      |   54 ++
- scripts/make_playlist.py      |  124 +++
- scripts/orbit_path.py         |  103 +++
- scripts/pipeline.py           |  112 +++
- scripts/plot_camera_path.py   |  182 ++++
- scripts/profile_predict.py    |  119 +++
- scripts/render_ply.py         |  162 ++++
- scripts/setup_windows_cuda.py |  313 +++++++
- src/sharp/cli/all.py          |   35 +
- src/sharp/cli/predict.py      |   19 +-
- src/sharp/cli/render.py       |    2 +-
- src/sharp/utils/camera.py     |   62 +-
- src/sharp/utils/gaussians.py  |   32 +-
- src/sharp/utils/io.py         |    1 +
- src/sharp/utils/linalg.py     |   36 +-
- uv.lock                       | 1484 +++++++++++++++++++++++++++++++++
- 21 files changed, 3204 insertions(+), 21 deletions(-)
- create mode 100644 WINDOWS.md
- create mode 100644 scripts/README.md
- create mode 100644 scripts/animate_path.py
- create mode 100644 scripts/camera_config.py
- create mode 100644 scripts/make_playlist.py
- create mode 100644 scripts/orbit_path.py
- create mode 100644 scripts/pipeline.py
- create mode 100644 scripts/plot_camera_path.py
- create mode 100644 scripts/profile_predict.py
- create mode 100644 scripts/render_ply.py
- create mode 100644 scripts/setup_windows_cuda.py
- create mode 100644 src/sharp/cli/all.py
- create mode 100644 uv.lock
-
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..e30da2c
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,2 @@
++*.patch -text
++
 diff --git a/.gitignore b/.gitignore
 index 49aa19b..fdebedd 100644
 --- a/.gitignore
@@ -170,10 +128,10 @@ index 3ddd63a..73513a0 100644
  exclude = [
 diff --git a/scripts/README.md b/scripts/README.md
 new file mode 100644
-index 0000000..0d4b758
+index 0000000..9b1034a
 --- /dev/null
 +++ b/scripts/README.md
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,155 @@
 +# Track pipeline
 +
 +Renders orbital camera moves from a single image with SHARP, then assembles them
@@ -261,6 +219,7 @@ index 0000000..0d4b758
 +| variable | default | effect |
 +|---|---|---|
 +| `canvas` | 1920x1080 | playlist canvas; clips are letterboxed, never cropped |
++| `render_depth` | False | also write a colourised `.depth.mp4` (costs ~6× the colour render) |
 +| `xfade_frames` | 7 | crossfade between clips; `0`-ish reads as a hard cut |
 +| `label` | True | burns the clip name into the playlist |
 +| `crf` | 18 | x264 quality (lower = better/bigger) |
@@ -274,7 +233,12 @@ index 0000000..0d4b758
 +| `--background` | render | `black`, `white`, `random_color`, `random_pixel` |
 +| `--color-space` | render | `linearRGB` / `sRGB`; defaults to the `.ply` metadata |
 +| `--eps` | render | splat low-pass filter; larger = softer, fewer needle artifacts |
-+| `--no-depth` | render | skip the `.depth.mp4` companion |
++| `--depth` | render | also write the colourised `.depth.mp4` companion (off by default) |
++
++Writing a `.depth.mp4` costs ~0.2 s per frame (matplotlib `turbo` colormap over the
++full-resolution depth buffer, then a second encode) versus ~0.03 s for the colour
++stream, so a 90-frame clip is ~7 s colour-only and ~25 s with depth. Turn it on only
++when you actually need per-pixel depth.
 +
 +## Practical limits
 +
@@ -486,10 +450,10 @@ index 0000000..82a8bf2
 +    raise SystemExit(main())
 diff --git a/scripts/camera_config.py b/scripts/camera_config.py
 new file mode 100644
-index 0000000..5c7de9c
+index 0000000..d37dc1c
 --- /dev/null
 +++ b/scripts/camera_config.py
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +"""Single source of truth for every tunable value in the SHARP track pipeline.
 +
 +Every script imports its defaults from here, so a change in one place propagates
@@ -522,6 +486,7 @@ index 0000000..5c7de9c
 +    whip_blur: int = 0            # temporal smear frames on the tail; 0 = off
 +
 +    # --- output ------------------------------------------------------------
++    render_depth: bool = False    # also write a colourised .depth.mp4 companion
 +    canvas: str = "1920x1080"     # playlist canvas (letterboxed, never cropped)
 +    xfade_frames: int = 7         # crossfade between clips in the playlist
 +    label: bool = True            # burn the clip name into the playlist
@@ -1216,10 +1181,10 @@ index 0000000..6ea30d5
 +    raise SystemExit(main())
 diff --git a/scripts/render_ply.py b/scripts/render_ply.py
 new file mode 100644
-index 0000000..3f0806d
+index 0000000..b8c1d01
 --- /dev/null
 +++ b/scripts/render_ply.py
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,164 @@
 +"""Render an orbital camera move for one .ply (or a directory of them).
 +
 +The camera travels one arc around a fixed look-at target: a fast mirrored intro,
@@ -1285,7 +1250,9 @@ index 0000000..3f0806d
 +                   help="defaults to the .ply metadata")
 +    r.add_argument("--eps", type=float, default=1e-2,
 +                   help="splat low-pass filter; larger = softer, fewer needles")
-+    r.add_argument("--no-depth", action="store_true", help="skip the .depth.mp4 companion")
++    r.add_argument("--depth", dest="render_depth", action="store_true", default=DEFAULTS.render_depth,
++                   help="also write a colourised .depth.mp4 companion (off by default: "
++                        "it costs ~6x more than the colour render)")
 +    return p
 +
 +
@@ -1351,7 +1318,7 @@ index 0000000..3f0806d
 +            low_pass_filter_eps=args.eps,
 +        )
 +        out_path = args.output_path / f"{ply.stem}.mp4"
-+        writer = io.VideoWriter(out_path, fps=shot.fps, render_depth=not args.no_depth)
++        writer = io.VideoWriter(out_path, fps=shot.fps, render_depth=args.render_depth)
 +        g = gaussians.to(device)
 +        whip_start = shot.steps - shot.whip_frames
 +        recent: deque[torch.Tensor] = deque(maxlen=max(2, shot.whip_blur))
