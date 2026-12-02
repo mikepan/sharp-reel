@@ -110,7 +110,6 @@ def test_cache_build_writes_expected_files(tmp_path):
 
     assert calls == [source.path]
     assert (manager.splat_path(source.key)).stat().st_size == 48 * BYTES_PER_SPLAT
-    assert manager.thumb_path(source.key).exists()
     assert meta["splats"] == 48
     assert meta["width"] == 3000 and meta["height"] == 2004
     assert meta["f_px"] == pytest.approx(1000.0)
@@ -188,7 +187,6 @@ def test_manifest_reports_ready_state(tmp_path):
     entry = manager.manifest()[0]
     assert entry["ready"] is True
     assert entry["splats"] == 8
-    assert entry["thumb"] is True
 
 
 def test_sha256_file_matches_known_digest(tmp_path):

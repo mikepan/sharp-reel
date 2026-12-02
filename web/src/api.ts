@@ -17,7 +17,6 @@ export interface SceneInfo {
   splats: number
   width: number
   height: number
-  thumb: boolean
   status: BuildStatus
 }
 

@@ -7,7 +7,7 @@ frame on the GPU in the browser — no server-side rasterisation, no encoding, n
 batch. Orientation and timing are adjustable while it plays.
 
 ```
-input/*.jpg ──► cache/<key>/{splat.bin, meta.json, thumb.jpg, source.jpg}
+input/*.jpg ──► cache/<key>/{splat.bin, meta.json}
 out/input_run/*.ply ──┘            (ingested when present, no model run)
 
             FastAPI (127.0.0.1:8765) ── SPA + JSON + 36 MB `.splat` per scene
@@ -143,7 +143,6 @@ http://0.0.0.0:8765`, which is the bind address, not a URL to open.
 | GET | `/api/scenes` | one entry per input image with build status |
 | GET | `/api/scenes/{key}` | full metadata (intrinsics + motion constants) |
 | GET | `/api/scenes/{key}/splat?limit=N` | the payload; immutable, ETagged, `limit` truncates to the N most opaque splats |
-| GET | `/api/scenes/{key}/thumb.jpg`, `/source.jpg` | reel imagery |
 | GET | `/api/events` | SSE build feed |
 | POST | `/api/rescan`, `/api/scenes/{key}/build` | force a scan / rebuild |
 

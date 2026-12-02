@@ -49,7 +49,8 @@ class Settings:
     checkpoint: Path | None = None
     warm: bool = True
     prefer_legacy: bool = True
-    watch_interval: float = 2.0
+    watch_interval: float = 0.5
+    build_workers: int = 1
     open_browser: bool = False
     web_dist: Path = WEB_DIST
 
@@ -85,28 +86,55 @@ def enqueue(state: State, src: ImageSource, *, force: bool = False) -> bool:
     return True
 
 
+async def _finish(state: State, src: ImageSource, prepared: object) -> None:
+    """Convert and commit one predicted scene, off the GPU thread."""
+    try:
+        meta = await asyncio.to_thread(state.cache.finish, src, prepared)
+        state.builds_done += 1
+        state.broker.publish(
+            {
+                "type": "build",
+                "id": src.key,
+                "name": src.stem,
+                "state": "ready",
+                "splats": meta["splats"],
+                "meta": _meta_summary(meta),
+            }
+        )
+        LOGGER.info("ready %s (%s splats)", src.stem, f"{meta['splats']:,}")
+    except Exception as error:  # keep the server alive, report the failure
+        LOGGER.exception("build failed for %s", src.stem)
+        state.cache.set_status(src.key, state="error", error=str(error))
+        state.broker.publish(
+            {
+                "type": "build",
+                "id": src.key,
+                "name": src.stem,
+                "state": "error",
+                "error": str(error),
+            }
+        )
+    finally:
+        state.queued.discard(src.key)
+        state.queue.task_done()
+
+
 async def _worker(state: State) -> None:
-    """Serialised build loop: one GPU job at a time."""
+    """Predict one image at a time and convert the previous one while it runs.
+
+    Prediction is GPU-bound (~0.9 s) and conversion is CPU-bound (~0.2 s). Handing the
+    conversion to a task as soon as the gaussians exist lets the GPU start the next
+    image immediately, instead of idling through the pack and the write.
+    """
+    pending: set[asyncio.Task] = set()
     while True:
         src, force = await state.queue.get()
+        state.broker.publish(
+            {"type": "build", "id": src.key, "name": src.stem, "state": "building"}
+        )
+        state.cache.set_status(src.key, state="building", progress=0.2, message="prediction")
         try:
-            state.broker.publish(
-                {"type": "build", "id": src.key, "name": src.stem, "state": "building"}
-            )
-            state.cache.set_status(src.key, state="building", progress=0.2, message="prediction")
-            meta = await asyncio.to_thread(state.cache.build, src, force=force)
-            state.builds_done += 1
-            state.broker.publish(
-                {
-                    "type": "build",
-                    "id": src.key,
-                    "name": src.stem,
-                    "state": "ready",
-                    "splats": meta["splats"],
-                    "meta": _meta_summary(meta),
-                }
-            )
-            LOGGER.info("ready %s (%s splats)", src.stem, f"{meta['splats']:,}")
+            prepared = await asyncio.to_thread(state.cache.prepare, src, force=force)
         except Exception as error:  # keep the server alive, report the failure
             LOGGER.exception("build failed for %s", src.stem)
             state.cache.set_status(src.key, state="error", error=str(error))
@@ -119,9 +147,33 @@ async def _worker(state: State) -> None:
                     "error": str(error),
                 }
             )
-        finally:
             state.queued.discard(src.key)
             state.queue.task_done()
+            continue
+
+        if prepared is None:  # already cached
+            meta = state.cache.meta(src.key) or {}
+            state.builds_done += 1
+            state.broker.publish(
+                {
+                    "type": "build",
+                    "id": src.key,
+                    "name": src.stem,
+                    "state": "ready",
+                    "splats": int(meta.get("splats", 0)),
+                    "meta": _meta_summary(meta),
+                }
+            )
+            state.queued.discard(src.key)
+            state.queue.task_done()
+            continue
+
+        task = asyncio.create_task(_finish(state, src, prepared))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+        # At most two conversions in flight keeps one image of headroom in RAM.
+        while len(pending) >= 2:
+            await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
 
 
 async def _watcher(state: State) -> None:
@@ -145,10 +197,10 @@ async def _watcher(state: State) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     state: State = app.state.dsh
-    tasks = [
-        asyncio.create_task(_worker(state)),
-        asyncio.create_task(_watcher(state)),
-    ]
+    workers = max(1, state.settings.build_workers)
+    tasks = [asyncio.create_task(_worker(state)) for _ in range(workers)]
+    tasks.append(asyncio.create_task(_watcher(state)))
+    LOGGER.info("build workers: %d", workers)
     state.started = time.time()
     if state.settings.warm:
         sources = await asyncio.to_thread(state.cache.sources)
@@ -289,26 +341,6 @@ def create_app(settings: Settings) -> FastAPI:
         headers["X-Splat-Count"] = str(size // BYTES_PER_SPLAT)
         return FileResponse(path, headers=headers)
 
-    @app.get("/api/scenes/{key}/thumb.jpg")
-    def scene_thumb(key: str, request: Request) -> FileResponse:
-        state = state_of(request)
-        path = state.cache.thumb_path(key)
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="no thumbnail")
-        return FileResponse(
-            path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
-        )
-
-    @app.get("/api/scenes/{key}/source.jpg")
-    def scene_source(key: str, request: Request) -> FileResponse:
-        state = state_of(request)
-        path = state.cache.source_path(key)
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="no source image")
-        return FileResponse(
-            path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
-        )
-
     # ---------------------------------------------------------------- control
     @app.post("/api/rescan")
     async def rescan(request: Request) -> dict:
@@ -435,7 +467,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-warm", action="store_true", help="do not build missing scenes at startup"
     )
     parser.add_argument("--no-watch", action="store_true", help="disable input folder watching")
-    parser.add_argument("--watch-interval", type=float, default=2.0)
+    parser.add_argument(
+        "--watch-interval",
+        type=float,
+        default=0.5,
+        help="seconds between input folder scans",
+    )
+    parser.add_argument(
+        "--build-workers",
+        type=int,
+        default=1,
+        help="images predicted at the same time; each reservation is ~11 GB of VRAM",
+    )
     parser.add_argument("--open", action="store_true", help="open the browser once serving")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument(
@@ -466,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         warm=not args.no_warm,
         prefer_legacy=not args.no_legacy,
         watch_interval=args.watch_interval,
+        build_workers=args.build_workers,
         open_browser=args.open,
     )
     app = create_app(settings)

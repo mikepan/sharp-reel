@@ -4,8 +4,6 @@ Layout::
 
     cache/<key>/meta.json      commit marker, written last
     cache/<key>/splat.bin      32 bytes per splat, opacity-sorted
-    cache/<key>/thumb.jpg      reel thumbnail
-    cache/<key>/source.jpg     the photograph, downscaled
 
 * ``key = "v<CACHE_VERSION>-<sha256(image)[:16]>"`` so renames/reorders never
   invalidate but edits and re-encodes do.
@@ -25,7 +23,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from PIL import Image, ImageOps
 from sharp.utils.gaussians import Gaussians3D, SceneMetaData, load_ply
 
 from .motion import SHOT_DEFAULTS, scene_motion_constants
@@ -34,8 +31,6 @@ from .splat import BYTES_PER_SPLAT, splat_to_bytes
 LOGGER = logging.getLogger(__name__)
 
 CACHE_VERSION = 1
-THUMB_MAX_PX = 720
-SOURCE_MAX_PX = 1800
 
 
 def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
@@ -61,6 +56,21 @@ class ImageSource:
     @property
     def key(self) -> str:
         return f"v{CACHE_VERSION}-{self.sha256[:16]}"
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """The GPU half of a build, waiting to be converted and written.
+
+    Splitting prediction from conversion is what lets the build worker start the next
+    image on the GPU while this one is packed on a CPU thread.
+    """
+
+    gaussians: Gaussians3D
+    metadata: SceneMetaData
+    origin: str
+    started: float
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -145,12 +155,6 @@ class CacheManager:
     def splat_path(self, key: str) -> Path:
         return self.entry_dir(key) / "splat.bin"
 
-    def thumb_path(self, key: str) -> Path:
-        return self.entry_dir(key) / "thumb.jpg"
-
-    def source_path(self, key: str) -> Path:
-        return self.entry_dir(key) / "source.jpg"
-
     def meta(self, key: str) -> dict | None:
         """Read metadata, or ``None`` when the entry is missing/incomplete."""
         path = self.entry_dir(key) / "meta.json"
@@ -203,7 +207,6 @@ class CacheManager:
                     "splats": int(meta["splats"]) if meta else 0,
                     "width": meta["width"] if meta else 0,
                     "height": meta["height"] if meta else 0,
-                    "thumb": bool(meta) and self.thumb_path(src.key).exists(),
                     "status": status,
                 }
             )
@@ -229,11 +232,27 @@ class CacheManager:
         return gaussians, metadata, "model"
 
     def build(self, src: ImageSource, *, force: bool = False) -> dict:
-        """Build (or reuse) one cache entry. Safe to call from a worker thread."""
+        """Build one cache entry, predict and conversion in the same call.
+
+        Kept for tests and one-shot callers; the server drives :meth:`prepare` and
+        :meth:`finish` separately so the GPU starts the next image while this one is
+        being packed.
+        """
+        prepared = self.prepare(src, force=force)
+        if prepared is None:
+            return self.meta(src.key)
+        return self.finish(src, prepared)
+
+    def prepare(self, src: ImageSource, *, force: bool = False) -> "Prepared | None":
+        """GPU half: reuse a cached entry, otherwise predict its gaussians.
+
+        Returns ``None`` when the entry already exists, so the caller can report it as
+        ready without touching the GPU.
+        """
         existing = None if force else self.meta(src.key)
         if existing is not None:
             self.set_status(src.key, state="ready", progress=1.0, message="cached")
-            return existing
+            return None
 
         started = time.perf_counter()
         status = self.set_status(
@@ -244,15 +263,30 @@ class CacheManager:
             started=time.time(),
             error=None,
         )
-        entry = self.entry_dir(src.key)
-        entry.mkdir(parents=True, exist_ok=True)
+        self.entry_dir(src.key).mkdir(parents=True, exist_ok=True)
 
+        predict_started = time.perf_counter()
         gaussians, metadata, origin = self._obtain(src)
+        predict_seconds = time.perf_counter() - predict_started
+        # Park the gaussians in host memory before handing them off: the conversion runs
+        # on a CPU thread, and leaving two predictions' worth of tensors resident on the
+        # GPU while the next one runs is enough to push a 24 GB card into paging.
+        gaussians = gaussians.to("cpu")
         status.origin = origin
         status.progress = 0.55
-        status.message = "converting"
+        status.message = "predicted"
+        return Prepared(gaussians, metadata, origin, started, {"predict": predict_seconds})
 
-        payload = splat_to_bytes(gaussians)
+    def finish(self, src: ImageSource, prepared: Prepared) -> dict:
+        """CPU half: convert, measure, and commit the metadata."""
+        status = self.set_status(
+            src.key, state="building", progress=0.6, message="converting", origin=prepared.origin
+        )
+
+        timings = dict(prepared.timings)
+        phase = time.perf_counter()
+        payload = splat_to_bytes(prepared.gaussians)
+        timings["convert"] = time.perf_counter() - phase
         count = len(payload) // BYTES_PER_SPLAT
         if count == 0:
             raise RuntimeError(f"no gaussians produced for {src.path}")
@@ -260,7 +294,9 @@ class CacheManager:
 
         status.progress = 0.8
         status.message = "measuring"
-        constants = scene_motion_constants(gaussians, metadata)
+        phase = time.perf_counter()
+        constants = scene_motion_constants(prepared.gaussians, prepared.metadata)
+        timings["constants"] = time.perf_counter() - phase
 
         meta = {
             "version": CACHE_VERSION,
@@ -268,7 +304,7 @@ class CacheManager:
             "name": src.stem,
             "image": src.path.name,
             "sha256": src.sha256,
-            "origin": origin,
+            "origin": prepared.origin,
             "splats": count,
             "splat_bytes": len(payload),
             "color_space": "sRGB",
@@ -277,20 +313,18 @@ class CacheManager:
             "created": time.time(),
         }
 
-        status.progress = 0.9
-        status.message = "thumbnails"
-        self._write_thumbnails(src, src.key)
-
-        self._write_json(entry / "meta.json", meta)
+        self._write_json(self.entry_dir(src.key) / "meta.json", meta)
         status.progress = 1.0
         status.message = "ready"
         status.state = "ready"
         status.finished = time.time()
-        status.timings = {"total": time.perf_counter() - started}
+        timings["total"] = time.perf_counter() - prepared.started
+        timings["finish"] = timings["convert"] + timings["constants"]
+        status.timings = timings
         LOGGER.info(
             "built %s (%s, %s splats) in %.2fs",
             src.key,
-            origin,
+            prepared.origin,
             f"{count:,}",
             status.timings["total"],
         )
@@ -309,22 +343,6 @@ class CacheManager:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         os.replace(tmp, path)
-
-    def _write_thumbnails(self, src: ImageSource, key: str) -> None:
-        try:
-            with Image.open(src.path) as image:
-                image = ImageOps.exif_transpose(image).convert("RGB")
-                for path, max_px, quality in (
-                    (self.thumb_path(key), THUMB_MAX_PX, 84),
-                    (self.source_path(key), SOURCE_MAX_PX, 90),
-                ):
-                    copy = image.copy()
-                    copy.thumbnail((max_px, max_px), Image.LANCZOS)
-                    tmp = path.with_suffix(path.suffix + ".tmp")
-                    copy.save(tmp, "JPEG", quality=quality, optimize=True)
-                    os.replace(tmp, path)
-        except Exception as error:  # thumbnails are nice-to-have, never fatal
-            LOGGER.warning("thumbnail failed for %s: %s", src.path.name, error)
 
     def prune(self, keep: Iterable[str]) -> list[str]:
         """Delete cache entries not in ``keep`` (explicit opt-in only)."""
