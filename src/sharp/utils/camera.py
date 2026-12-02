@@ -15,7 +15,9 @@ import torch
 from .gaussians import Gaussians3D
 from .linalg import eyes
 
-TrajetoryType = Literal["swipe", "shake", "rotate", "rotate_forward"]
+TrajetoryType = Literal[
+    "swipe", "shake", "rotate", "rotate_forward", "track_horizontal", "track_vertical"
+]
 LookAtMode = Literal["point", "ahead"]
 
 
@@ -100,6 +102,14 @@ def create_eye_trajectory(
         )
     elif params.type == "rotate_forward":
         return create_eye_trajectory_rotate_forward(
+            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
+        )
+    elif params.type == "track_horizontal":
+        return create_eye_trajectory_track_horizontal(
+            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
+        )
+    elif params.type == "track_vertical":
+        return create_eye_trajectory_track_vertical(
             max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
         )
     else:
@@ -200,11 +210,56 @@ def create_eye_trajectory_rotate_forward(
     return eye_positions
 
 
+def create_eye_trajectory_track_horizontal(
+    offset_xyz_m: np.ndarray,
+    distance_m: float,
+    num_steps: int,
+    num_repeats: int,
+) -> list[torch.Tensor]:
+    """Slide the camera left to right at a fixed height and depth.
+
+    Unlike `swipe`, which also moves the eye, this is a pure lateral dolly: the
+    eye keeps looking at the same focus point (see `PinholeCameraModel`), so the
+    subject is locked in the middle of frame while the background parallaxes.
+    The move is one-way: the first frame sits at the left extreme, the last at
+    the right extreme, travelling at constant speed.
+    """
+    offset_x_m, _, _ = offset_xyz_m
+    eye_positions = [
+        torch.tensor([x, 0.0, distance_m], dtype=torch.float32)
+        for x in np.linspace(-offset_x_m, offset_x_m, num_steps)
+    ]
+    return eye_positions * num_repeats
+
+
+def create_eye_trajectory_track_vertical(
+    offset_xyz_m: np.ndarray,
+    distance_m: float,
+    num_steps: int,
+    num_repeats: int,
+) -> list[torch.Tensor]:
+    """Crane/jib move: lower the camera, then raise it, at fixed depth.
+
+    The focus point is unchanged, so the camera tilts slightly to keep the
+    subject centred as it rises. This is a one-way move: the first frame sits at
+    the bottom extreme, the last at the top. Note that y points down (OpenCV
+    convention), so the sweep runs from +offset down to -offset.
+    """
+    _, offset_y_m, _ = offset_xyz_m
+    eye_positions = [
+        torch.tensor([0.0, y, distance_m], dtype=torch.float32)
+        for y in np.linspace(offset_y_m, -offset_y_m, num_steps)
+    ]
+    return eye_positions * num_repeats
+
+
 def create_camera_model(
     scene: Gaussians3D,
     intrinsics: torch.Tensor,
     resolution_px: tuple[int, int],
     lookat_mode: LookAtMode = "point",
+    lookat_point: tuple[float, float, float] | None = None,
+    min_depth_focus: float = 1.0,
 ) -> PinholeCameraModel:
     """Create camera model to simulate general pinhole camera."""
     screen_extrinsics = torch.eye(4)
@@ -224,8 +279,9 @@ def create_camera_model(
         screen_intrinsics=screen_intrinsics,
         screen_resolution_px=screen_resolution_px,
         focus_depth_quantile=0.1,
-        min_depth_focus=2.0,
+        min_depth_focus=min_depth_focus,
         lookat_mode=lookat_mode,
+        lookat_point=lookat_point,
     )
     return camera_model
 
@@ -278,7 +334,7 @@ class PinholeCameraModel:
         screen_intrinsics: torch.Tensor,
         screen_resolution_px: tuple[int, int],
         focus_depth_quantile: float = 0.1,
-        min_depth_focus: float = 2.0,
+        min_depth_focus: float = 1.0,
         lookat_point: tuple[float, float, float] | None = None,
         lookat_mode: LookAtMode = "point",
     ) -> None:

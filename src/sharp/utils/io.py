@@ -189,6 +189,7 @@ class VideoWriter(OutputWriter):
         self.image_writer = iio.get_writer(output_path, fps=fps)
 
         self.max_depth_estimate = None
+        self.depth_writer = None
         if render_depth:
             self.depth_writer = iio.get_writer(output_path.with_suffix(".depth.mp4"), fps=fps)
 

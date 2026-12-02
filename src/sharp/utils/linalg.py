@@ -51,12 +51,36 @@ def quaternions_from_rotation_matrices(matrices: torch.Tensor) -> torch.Tensor:
     """
     if not matrices.shape[-2:] == (3, 3):
         raise ValueError(f"matrices have invalid shape {matrices.shape}")
-    matrices_np = matrices.detach().cpu().numpy()
-    quaternions_np = Rotation.from_matrix(matrices_np.reshape(-1, 3, 3)).as_quat()
-    # We use a convention where the w component is at the start of the quaternion.
-    quaternions_np = quaternions_np[:, [3, 0, 1, 2]]
-    quaternions_np = quaternions_np.reshape(matrices_np.shape[:-2] + (4,))
-    return torch.as_tensor(quaternions_np, device=matrices.device, dtype=matrices.dtype)
+    # Vectorised Shepperd conversion. The scipy path this replaced detoured
+    # through numpy on the CPU and cost seconds for a 1.2M batch.
+    m = matrices
+    m00, m01, m02 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2]
+    m10, m11, m12 = m[..., 1, 0], m[..., 1, 1], m[..., 1, 2]
+    m20, m21, m22 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2]
+    trace = m00 + m11 + m22
+
+    # pick the branch with the largest denominator for numerical stability
+    case_w = trace > 0
+    case_x = (~case_w) & (m00 >= m11) & (m00 >= m22)
+    case_y = (~case_w) & (~case_x) & (m11 >= m22)
+    case_z = ~(case_w | case_x | case_y)
+
+    s_w = torch.sqrt(torch.clamp(1.0 + trace, min=1e-12)) * 2.0
+    s_x = torch.sqrt(torch.clamp(1.0 + m00 - m11 - m22, min=1e-12)) * 2.0
+    s_y = torch.sqrt(torch.clamp(1.0 - m00 + m11 - m22, min=1e-12)) * 2.0
+    s_z = torch.sqrt(torch.clamp(1.0 - m00 - m11 + m22, min=1e-12)) * 2.0
+
+    w = torch.where(case_w, 0.25 * s_w, torch.where(case_x, (m21 - m12) / s_x,
+          torch.where(case_y, (m02 - m20) / s_y, (m10 - m01) / s_z)))
+    x = torch.where(case_w, (m21 - m12) / s_w, torch.where(case_x, 0.25 * s_x,
+          torch.where(case_y, (m01 + m10) / s_y, (m02 + m20) / s_z)))
+    y = torch.where(case_w, (m02 - m20) / s_w, torch.where(case_x, (m01 + m10) / s_x,
+          torch.where(case_y, 0.25 * s_y, (m12 + m21) / s_z)))
+    z = torch.where(case_w, (m10 - m01) / s_w, torch.where(case_x, (m02 + m20) / s_x,
+          torch.where(case_y, (m12 + m21) / s_y, 0.25 * s_z)))
+
+    quaternions = torch.stack([w, x, y, z], dim=-1)
+    return quaternions / torch.linalg.norm(quaternions, dim=-1, keepdim=True).clamp_min(1e-12)
 
 
 def get_cross_product_matrix(vectors: torch.Tensor) -> torch.Tensor:

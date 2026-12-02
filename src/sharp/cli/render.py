@@ -63,7 +63,7 @@ def render_cli(input_path: Path, output_path: Path, verbose: bool):
             gaussians=gaussians,
             metadata=metadata,
             params=params,
-            output_path=(output_path / scene_path.stem).with_suffix(".mp4"),
+            output_path=output_path / f"{scene_path.stem}.mp4",
         )
 
 

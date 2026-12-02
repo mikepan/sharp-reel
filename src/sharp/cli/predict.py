@@ -84,15 +84,22 @@ def predict_cli(
     """Predict Gaussians from input images."""
     logging_utils.configure(logging.DEBUG if verbose else logging.INFO)
 
-    extensions = io.get_supported_image_extensions()
+    # Extensions come from Pillow and include case variants (".png" and ".PNG"),
+    # while Path.glob is case-insensitive on Windows/macOS: globbing once per
+    # variant returns the same file several times. Walk once and compare the
+    # lowercased suffix instead, so every image is processed exactly once.
+    extensions = {ext.lower() for ext in io.get_supported_image_extensions()}
 
     image_paths = []
     if input_path.is_file():
-        if input_path.suffix in extensions:
+        if input_path.suffix.lower() in extensions:
             image_paths = [input_path]
     else:
-        for ext in extensions:
-            image_paths.extend(list(input_path.glob(f"**/*{ext}")))
+        image_paths = sorted(
+            path
+            for path in input_path.rglob("*")
+            if path.is_file() and path.suffix.lower() in extensions
+        )
 
     if len(image_paths) == 0:
         LOGGER.info("No valid images found. Input was %s.", input_path)
@@ -148,7 +155,9 @@ def predict_cli(
         save_ply(gaussians, f_px, (height, width), output_path / f"{image_path.stem}.ply")
 
         if with_rendering:
-            output_video_path = (output_path / image_path.stem).with_suffix(".mp4")
+            # NB: str-concatenate instead of Path.with_suffix: names like
+            # "Qwen_image_2.1_00008" would otherwise lose ".1_00008" as a suffix.
+            output_video_path = output_path / f"{image_path.stem}.mp4"
             LOGGER.info("Rendering trajectory to %s", output_video_path)
 
             metadata = SceneMetaData(intrinsics[0, 0].item(), (width, height), "linearRGB")
