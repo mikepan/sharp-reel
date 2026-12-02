@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>SHARP · live reel</title>
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <div id="app">
+      <div id="stage">
+        <div id="view-frame">
+          <canvas id="view-a"></canvas>
+          <canvas id="view-b"></canvas>
+        </div>
+      </div>
+
+      <div id="scrim"></div>
+
+      <div id="state" class="state">
+        <div class="state-title" id="state-title">starting</div>
+        <div class="state-detail" id="state-detail"></div>
+        <div class="bar"><span id="bar-fill"></span></div>
+      </div>
+
+      <header id="hud">
+        <div class="hud-left">
+          <span class="dot" id="hud-dot"></span>
+          <span id="hud-name">—</span>
+        </div>
+        <div class="hud-right">
+          <span id="hud-counter">0 / 0</span>
+          <span id="hud-stats">—</span>
+        </div>
+      </header>
+
+      <footer id="controls">
+        <div class="row">
+          <button id="btn-play" class="icon" title="Play / pause (space)">❚❚</button>
+          <div id="timeline" title="Click to scrub within the shot">
+            <div id="timeline-fill"></div>
+            <div id="timeline-knob"></div>
+          </div>
+          <span id="clock">0.00 s</span>
+          <button id="btn-next" class="icon" title="Next scene (N)">⏭</button>
+          <button id="btn-settings" class="icon" title="Settings (S)">⚙</button>
+        </div>
+      </footer>
+
+      <aside id="panel" hidden>
+        <div class="panel-head">
+          <span>reel settings</span>
+          <button id="btn-close" class="icon small" title="Close">✕</button>
+        </div>
+
+        <div class="field">
+          <label>track orientation</label>
+          <div class="segmented" id="seg-axis">
+            <button data-axis="horizontal">horizontal</button>
+            <button data-axis="vertical">vertical</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="duration">shot duration <output id="out-duration">3.0 s</output></label>
+          <input id="duration" type="range" min="1" max="12" step="0.1" value="3" />
+        </div>
+
+        <div class="field">
+          <label for="whip">whip length <output id="out-whip">0.23 s</output></label>
+          <input id="whip" type="range" min="0" max="2" step="0.05" value="0.233" />
+        </div>
+
+        <div class="field">
+          <label for="whip-angle">whip sweep <output id="out-whip-angle">22°</output></label>
+          <input id="whip-angle" type="range" min="0" max="60" step="1" value="22" />
+        </div>
+
+        <div class="field">
+          <label for="whip-ratio">whip speed-up <output id="out-whip-ratio">20×</output></label>
+          <input id="whip-ratio" type="range" min="1" max="40" step="1" value="20" />
+        </div>
+
+        <div class="field">
+          <label for="intro">mirrored intro <output id="out-intro">0.23 s</output></label>
+          <input id="intro" type="range" min="0" max="1.5" step="0.05" value="0.233" />
+        </div>
+
+        <div class="field">
+          <label for="disparity">parallax <output id="out-disparity">0.075</output></label>
+          <input id="disparity" type="range" min="0.01" max="0.2" step="0.005" value="0.075" />
+        </div>
+
+        <div class="field">
+          <label for="fade">crossfade length <output id="out-fade">250 ms</output></label>
+          <input id="fade" type="range" min="0" max="1500" step="50" value="250" />
+        </div>
+
+        <div class="field">
+          <label for="quality">render scale <output id="out-quality">100%</output></label>
+          <input id="quality" type="range" min="0.5" max="1" step="0.05" value="1" />
+        </div>
+
+        <div class="field inline">
+          <label class="check"><input id="loop" type="checkbox" checked /> loop reel</label>
+          <label class="check"><input id="hide-ui" type="checkbox" /> hide UI</label>
+        </div>
+
+        <div class="field">
+          <label>presets</label>
+          <div class="presets">
+            <button data-preset="video">video default</button>
+            <button data-preset="slow">slow drift</button>
+            <button data-preset="snap">snappy whip</button>
+          </div>
+        </div>
+
+        <div class="panel-foot" id="panel-foot"></div>
+      </aside>
+
+      <div id="error" hidden></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

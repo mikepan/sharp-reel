@@ -66,6 +66,26 @@ sharp predict -i /path/to/input/images -o /path/to/output/gaussians --render
 sharp render -i /path/to/output/gaussians -o /path/to/output/renderings
 ```
 
+## Live web reel (no rasterisation, no encoding)
+
+Instead of rendering every camera move to MP4, the gaussians can be served directly and
+the camera move performed in real time in the browser:
+
+```
+cd web
+npm install
+npm run build
+cd ..
+uv run --extra web python -m webapp.server --open
+```
+
+Each image is converted to gaussians once and cached as a compact `.splat` payload, so
+after the first run the reel reaches its first frame in under a second and new images
+appear about a second after they are dropped into `input/`. Track orientation
+(horizontal/vertical), shot duration, whip length/sweep/speed-up, mirrored intro,
+parallax and the crossfade length between shots are live controls. See
+[docs/web-reel.md](docs/web-reel.md).
+
 ## Evaluation
 
 Please refer to the paper for both quantitative and qualitative evaluations.

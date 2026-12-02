@@ -1,0 +1,450 @@
+"""FastAPI server: cache management, splat streaming, and the reel SPA.
+
+Run with::
+
+    uv run python -m webapp.server --port 8765 --open
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import logging
+import threading
+import time
+import webbrowser
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .cache import CACHE_VERSION, CacheManager, ImageSource
+from .events import Broker
+from .generate import Generator
+from .motion import SHOT_DEFAULTS
+from .splat import BYTES_PER_SPLAT
+
+LOGGER = logging.getLogger("webapp")
+ROOT = Path(__file__).resolve().parent.parent
+WEB_DIST = ROOT / "web" / "dist"
+
+
+@dataclass
+class Settings:
+    """Server configuration."""
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+    input_dir: Path = ROOT / "input"
+    cache_dir: Path = ROOT / "cache"
+    legacy_ply_dir: Path | None = ROOT / "out" / "input_run"
+    device: str = "auto"
+    checkpoint: Path | None = None
+    warm: bool = True
+    prefer_legacy: bool = True
+    watch_interval: float = 2.0
+    open_browser: bool = False
+    web_dist: Path = WEB_DIST
+
+
+@dataclass
+class State:
+    """Shared mutable state for the app."""
+
+    settings: Settings
+    cache: CacheManager
+    broker: Broker = field(default_factory=Broker)
+    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    queued: set[str] = field(default_factory=set)
+    known: set[str] = field(default_factory=set)
+    generator: Any = None
+    started: float = field(default_factory=time.time)
+    builds_done: int = 0
+
+    def sources_by_key(self) -> dict[str, ImageSource]:
+        return {src.key: src for src in self.cache.sources()}
+
+
+def enqueue(state: State, src: ImageSource, *, force: bool = False) -> bool:
+    """Queue one build, deduplicated by cache key."""
+    if not force and state.cache.meta(src.key) is not None:
+        return False
+    if src.key in state.queued:
+        return False
+    state.queued.add(src.key)
+    state.cache.set_status(src.key, state="queued", progress=0.0, message="queued")
+    state.queue.put_nowait((src, force))
+    state.broker.publish({"type": "build", "id": src.key, "name": src.stem, "state": "queued"})
+    return True
+
+
+async def _worker(state: State) -> None:
+    """Serialised build loop: one GPU job at a time."""
+    while True:
+        src, force = await state.queue.get()
+        try:
+            state.broker.publish(
+                {"type": "build", "id": src.key, "name": src.stem, "state": "building"}
+            )
+            state.cache.set_status(src.key, state="building", progress=0.2, message="prediction")
+            meta = await asyncio.to_thread(state.cache.build, src, force=force)
+            state.builds_done += 1
+            state.broker.publish(
+                {
+                    "type": "build",
+                    "id": src.key,
+                    "name": src.stem,
+                    "state": "ready",
+                    "splats": meta["splats"],
+                    "meta": _meta_summary(meta),
+                }
+            )
+            LOGGER.info("ready %s (%s splats)", src.stem, f"{meta['splats']:,}")
+        except Exception as error:  # keep the server alive, report the failure
+            LOGGER.exception("build failed for %s", src.stem)
+            state.cache.set_status(src.key, state="error", error=str(error))
+            state.broker.publish(
+                {
+                    "type": "build",
+                    "id": src.key,
+                    "name": src.stem,
+                    "state": "error",
+                    "error": str(error),
+                }
+            )
+        finally:
+            state.queued.discard(src.key)
+            state.queue.task_done()
+
+
+async def _watcher(state: State) -> None:
+    """Pick up images added to (or removed from) the input folder."""
+    while True:
+        await asyncio.sleep(state.settings.watch_interval)
+        try:
+            sources = await asyncio.to_thread(state.cache.sources)
+        except Exception:  # a transient stat failure must not kill the watcher
+            LOGGER.exception("scan failed")
+            continue
+        keys = {src.key for src in sources}
+        if keys != state.known:
+            state.known = keys
+            state.broker.publish({"type": "scenes", "count": len(keys)})
+            LOGGER.info("input changed: %d scene(s)", len(keys))
+        for src in sources:
+            enqueue(state, src)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    state: State = app.state.dsh
+    tasks = [
+        asyncio.create_task(_worker(state)),
+        asyncio.create_task(_watcher(state)),
+    ]
+    state.started = time.time()
+    if state.settings.warm:
+        sources = await asyncio.to_thread(state.cache.sources)
+        state.known = {src.key for src in sources}
+        queued = sum(enqueue(state, src) for src in sources)
+        LOGGER.info("warm-up: %d scene(s), %d to build", len(sources), queued)
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+def _meta_summary(meta: dict) -> dict:
+    """Small subset of meta for the scene list/SSE (the full one is fetched separately)."""
+    return {
+        "id": meta["key"],
+        "name": meta["name"],
+        "width": meta["width"],
+        "height": meta["height"],
+        "f_px": meta["f_px"],
+        "splats": meta["splats"],
+        "splat_bytes": meta["splat_bytes"],
+        "focus_m": meta["focus_m"],
+        "amp_scale": meta["amp_scale"],
+    }
+
+
+def create_app(settings: Settings) -> FastAPI:
+    """Build the application (separate from ``main`` so tests can use a temp dir)."""
+    generator = Generator(device=settings.device, checkpoint=settings.checkpoint)
+
+    cache = CacheManager(
+        settings.cache_dir,
+        settings.input_dir,
+        legacy_ply_dir=settings.legacy_ply_dir,
+        generate=generator,
+        prefer_legacy=settings.prefer_legacy,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI):
+        app.state.dsh = State(settings=settings, cache=cache, generator=generator)
+        async with lifespan(app):
+            yield
+
+    app = FastAPI(title="SHARP live reel", version=str(CACHE_VERSION), lifespan=_lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def state_of(request: Request) -> State:
+        return request.app.state.dsh
+
+    # ------------------------------------------------------------- metadata
+    @app.get("/api/health")
+    def health(request: Request) -> dict:
+        state = state_of(request)
+        scenes = state.cache.manifest()
+        return {
+            "ok": True,
+            "version": CACHE_VERSION,
+            "device": str(state.generator.device) if state.generator else None,
+            "cache_dir": str(state.settings.cache_dir),
+            "input_dir": str(state.settings.input_dir),
+            "scenes": len(scenes),
+            "ready": sum(1 for scene in scenes if scene["ready"]),
+            "queued": len(state.queued),
+            "builds_done": state.builds_done,
+            "web_built": (state.settings.web_dist / "index.html").exists(),
+            "uptime_s": round(time.time() - state.started, 1),
+        }
+
+    @app.get("/api/defaults")
+    def defaults() -> dict:
+        return {
+            "shot": SHOT_DEFAULTS,
+            "splat_bytes": BYTES_PER_SPLAT,
+            "reel": {
+                "duration_s": SHOT_DEFAULTS["steps"] / SHOT_DEFAULTS["fps"],
+                "fade_ms": SHOT_DEFAULTS["xfade_frames"] / SHOT_DEFAULTS["fps"] * 1000.0,
+                "axis": "horizontal",
+                "loop": True,
+            },
+        }
+
+    @app.get("/api/scenes")
+    def scenes(request: Request) -> dict:
+        state = state_of(request)
+        return {"scenes": state.cache.manifest(), "queued": len(state.queued)}
+
+    @app.get("/api/scenes/{key}")
+    def scene_meta(key: str, request: Request) -> dict:
+        state = state_of(request)
+        meta = state.cache.meta(key)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="scene not built yet")
+        return meta
+
+    @app.get("/api/scenes/{key}/status")
+    def scene_status(key: str, request: Request) -> dict:
+        return state_of(request).cache.status(key)
+
+    # ---------------------------------------------------------------- assets
+    @app.get("/api/scenes/{key}/splat")
+    def scene_splat(key: str, request: Request, limit: int | None = None) -> Response:
+        state = state_of(request)
+        meta = state.cache.meta(key)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="scene not built yet")
+        path = state.cache.splat_path(key)
+        size = path.stat().st_size
+        etag = f'"{key}-{size}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "Content-Type": "application/octet-stream",
+        }
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        if limit is not None:
+            if limit <= 0:
+                raise HTTPException(status_code=400, detail="limit must be positive")
+            count = max(1, min(int(limit), size // BYTES_PER_SPLAT))
+            with path.open("rb") as handle:
+                payload = handle.read(count * BYTES_PER_SPLAT)
+            headers["X-Splat-Count"] = str(count)
+            return Response(content=payload, headers=headers)
+        headers["X-Splat-Count"] = str(size // BYTES_PER_SPLAT)
+        return FileResponse(path, headers=headers)
+
+    @app.get("/api/scenes/{key}/thumb.jpg")
+    def scene_thumb(key: str, request: Request) -> FileResponse:
+        state = state_of(request)
+        path = state.cache.thumb_path(key)
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="no thumbnail")
+        return FileResponse(
+            path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
+        )
+
+    @app.get("/api/scenes/{key}/source.jpg")
+    def scene_source(key: str, request: Request) -> FileResponse:
+        state = state_of(request)
+        path = state.cache.source_path(key)
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="no source image")
+        return FileResponse(
+            path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
+        )
+
+    # ---------------------------------------------------------------- control
+    @app.post("/api/rescan")
+    async def rescan(request: Request) -> dict:
+        state = state_of(request)
+        sources = await asyncio.to_thread(state.cache.sources)
+        state.known = {src.key for src in sources}
+        queued = sum(enqueue(state, src) for src in sources)
+        return {"scenes": len(sources), "queued": queued}
+
+    @app.post("/api/scenes/{key}/build")
+    async def rebuild(key: str, request: Request) -> dict:
+        state = state_of(request)
+        sources = await asyncio.to_thread(state.sources_by_key)
+        src = sources.get(key)
+        if src is None:
+            raise HTTPException(status_code=404, detail="unknown scene")
+        enqueue(state, src, force=True)
+        return {"queued": True, "id": key}
+
+    @app.get("/api/events")
+    async def events(request: Request) -> StreamingResponse:
+        state = state_of(request)
+        queue = state.broker.subscribe()
+
+        async def stream():
+            hello = {
+                "type": "hello",
+                "scenes": len(state.known),
+                "queued": len(state.queued),
+                "version": CACHE_VERSION,
+            }
+            yield state.broker.format(hello)
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    yield state.broker.format(event)
+            finally:
+                state.broker.unsubscribe(queue)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------------- SPA
+    dist = settings.web_dist
+    assets = dist / "assets"
+    if assets.exists():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request) -> Any:
+        index_html = dist / "index.html"
+        if index_html.exists():
+            return FileResponse(index_html, headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(
+            "<h1>SHARP live reel</h1>"
+            "<p>The frontend has not been built yet.</p>"
+            "<pre>cd web\nnpm install\nnpm run build</pre>"
+            "<p>The API is already live at <code>/api/health</code>.</p>",
+            status_code=503,
+        )
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        return Response(status_code=204)
+
+    return app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--input", type=Path, default=ROOT / "input", help="folder of source images"
+    )
+    parser.add_argument("--cache", type=Path, default=ROOT / "cache", help="splat cache folder")
+    parser.add_argument(
+        "--legacy-ply",
+        type=Path,
+        default=ROOT / "out" / "input_run",
+        help="existing sharp predict output to ingest instead of re-running the model",
+    )
+    parser.add_argument("--no-legacy", action="store_true", help="ignore legacy PLYs")
+    parser.add_argument("--device", default="auto", help="auto | cuda | cpu | mps")
+    parser.add_argument("-c", "--checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--no-warm", action="store_true", help="do not build missing scenes at startup"
+    )
+    parser.add_argument("--no-watch", action="store_true", help="disable input folder watching")
+    parser.add_argument("--watch-interval", type=float, default=2.0)
+    parser.add_argument("--open", action="store_true", help="open the browser once serving")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    import uvicorn
+
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    settings = Settings(
+        host=args.host,
+        port=args.port,
+        input_dir=args.input,
+        cache_dir=args.cache,
+        legacy_ply_dir=None if args.no_legacy else args.legacy_ply,
+        device=args.device,
+        checkpoint=args.checkpoint,
+        warm=not args.no_warm,
+        prefer_legacy=not args.no_legacy,
+        watch_interval=args.watch_interval,
+        open_browser=args.open,
+    )
+    app = create_app(settings)
+    url = f"http://{settings.host}:{settings.port}"
+    LOGGER.info("serving %s (input %s, cache %s)", url, settings.input_dir, settings.cache_dir)
+    if not (settings.web_dist / "index.html").exists():
+        LOGGER.warning(
+            "frontend not built: run `cd web && npm install && npm run build` (API only for now)"
+        )
+    if settings.open_browser:
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info", access_log=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

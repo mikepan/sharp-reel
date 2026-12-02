@@ -17,6 +17,14 @@ dependencies = [
   "torchvision",
 ]
 
+[project.optional-dependencies]
+# Live browser reel backend: `uv run --extra web python -m webapp.server`
+web = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+]
+dev = ["pytest>=8"]
+
 [project.scripts]
 sharp = "sharp.cli:main_cli"
 all = "sharp.cli.all:main"

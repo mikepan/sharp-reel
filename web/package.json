@@ -1,0 +1,26 @@
+{
+  "name": "sharp-reel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Live browser reel for SHARP gaussian splats",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "e2e:capture": "node e2e/capture.mjs",
+    "e2e:reel": "node e2e/reel.mjs",
+    "e2e:ui": "node e2e/ui.mjs"
+  },
+  "dependencies": {
+    "gsplat": "1.2.9"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2",
+    "typescript": "^5.6.0",
+    "vite": "^7.0.0",
+    "vitest": "^3.0.0"
+  }
+}
