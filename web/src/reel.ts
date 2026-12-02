@@ -16,7 +16,13 @@
  */
 
 import { api, fetchSplat, type SceneInfo, type SceneMeta } from './api'
-import { DEFAULT_SHOT, SHOT_LIMITS, type ShotSettings } from './motion'
+import {
+  crossfadeSeconds,
+  DEFAULT_SHOT,
+  SHOT_LIMITS,
+  type ShotSettings,
+  type Sway,
+} from './motion'
 import { Stage } from './stage'
 
 type Phase =
@@ -55,8 +61,13 @@ const clamp = (value: number, min: number, max: number) =>
 const CROSSFADE_GRACE_MS = 1500
 
 export class Reel {
-  private readonly stages: [Stage, Stage]
+  private readonly stages: [Stage, Stage, Stage]
   private front = 0
+  /** The stage still holding the scene we came from, so "back" is instant. */
+  private prevStage: number | null = null
+  private prevId: string | null = null
+  /** The stage the next scene is being (or has been) staged in. */
+  private stagedStage: number | null = null
   private readonly hooks: ReelHooks
 
   private scenes: SceneInfo[] = []
@@ -64,7 +75,7 @@ export class Reel {
   private index = -1
 
   private shot: ShotSettings = { ...DEFAULT_SHOT }
-  private fadeMs = 300
+  private fadeMs = crossfadeSeconds(DEFAULT_SHOT) * 1000
   private quality = 1
   private loop = true
 
@@ -77,6 +88,9 @@ export class Reel {
 
   private incomingId: string | null = null
   private incomingIndex: number | null = null
+  /** Where the next transition should go; null means "wherever the replay order leads". */
+  private targetIndex: number | null = null
+  private shuffling = false
   private preparing = false
   private prepared = false
   private fallbackDip = false
@@ -92,20 +106,67 @@ export class Reel {
   private readonly scrim: HTMLElement | null
   private readonly frame: HTMLElement
 
-  constructor(frame: HTMLElement, canvases: [HTMLCanvasElement, HTMLCanvasElement], hooks: ReelHooks = {}) {
+  /** Pointer-driven sway: an impulse that decays back to centre when the mouse stops. */
+  private readonly sway: Sway = { x: 0, y: 0 }
+  private readonly swayTarget: Sway = { x: 0, y: 0 }
+  private lastPointer: { x: number; y: number } | null = null
+
+  constructor(
+    frame: HTMLElement,
+    canvases: [HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement],
+    hooks: ReelHooks = {},
+  ) {
     this.frame = frame
     this.hooks = hooks
     this.scrim = document.getElementById('scrim')
-    this.stages = [new Stage(canvases[0], this.shot), new Stage(canvases[1], this.shot)]
+    this.stages = [
+      new Stage(canvases[0], this.shot),
+      new Stage(canvases[1], this.shot),
+      new Stage(canvases[2], this.shot),
+    ]
     window.addEventListener('resize', () => this.resize())
+    window.addEventListener('pointermove', this.onPointerMove, { passive: true })
+  }
+
+  /** Turn pointer motion into a normalised impulse; stillness is handled by the decay. */
+  private onPointerMove = (event: PointerEvent): void => {
+    if (this.lastPointer === null) {
+      this.lastPointer = { x: event.clientX, y: event.clientY }
+      return
+    }
+    const dx = (event.clientX - this.lastPointer.x) / Math.max(1, window.innerWidth)
+    const dy = (event.clientY - this.lastPointer.y) / Math.max(1, window.innerHeight)
+    this.lastPointer = { x: event.clientX, y: event.clientY }
+    const gain = 2.5
+    this.swayTarget.x = clamp(this.swayTarget.x + dx * gain, -1, 1)
+    this.swayTarget.y = clamp(this.swayTarget.y + dy * gain, -1, 1)
+  }
+
+  /** Decay the impulse, then ease the applied offset toward it. */
+  private updateSway(dt: number): void {
+    const decay = Math.exp(-dt / 0.3)
+    this.swayTarget.x *= decay
+    this.swayTarget.y *= decay
+    const follow = 1 - Math.exp(-dt / 0.07)
+    this.sway.x += (this.swayTarget.x - this.sway.x) * follow
+    this.sway.y += (this.swayTarget.y - this.sway.y) * follow
   }
 
   private get current(): Stage {
     return this.stages[this.front]
   }
 
-  private get incoming(): Stage {
-    return this.stages[1 - this.front]
+  /** A stage that is neither showing nor holding the scene we came from. */
+  private get freeStage(): number {
+    for (let i = 0; i < this.stages.length; i++) {
+      if (i !== this.front && i !== this.prevStage) return i
+    }
+    return (this.front + 1) % this.stages.length
+  }
+
+  /** The stage the next scene is staged in, if any. */
+  private get staged(): Stage | null {
+    return this.stagedStage === null ? null : this.stages[this.stagedStage]
   }
 
   // ------------------------------------------------------------------ setup
@@ -132,13 +193,14 @@ export class Reel {
       this.shot = {
         axis: reel.axis,
         duration_s: reel.duration_s ?? shot.steps / shot.fps,
+        drift_deg: reel.drift_deg ?? DEFAULT_SHOT.drift_deg,
         whip_s: shot.whip_frames / shot.fps,
-        whip_deg: shot.whip_angle,
+        whip_deg: reel.whip_deg ?? shot.whip_angle,
         whip_ratio: shot.whip_ratio,
-        intro_s: shot.intro_frames / shot.fps,
-        max_disparity: shot.max_disparity,
+        // One knob drives both: the intro is the mirror of the whip.
+        intro_s: shot.whip_frames / shot.fps,
       }
-      this.fadeMs = reel.fade_ms
+      this.fadeMs = crossfadeSeconds(this.shot) * 1000
       this.loop = reel.loop
     } catch {
       /* defaults are a nicety; the built-in ones are already correct */
@@ -183,15 +245,15 @@ export class Reel {
     next.whip_deg = clamp(next.whip_deg, SHOT_LIMITS.whip_deg[0], SHOT_LIMITS.whip_deg[1])
     next.whip_ratio = clamp(next.whip_ratio, SHOT_LIMITS.whip_ratio[0], SHOT_LIMITS.whip_ratio[1])
     next.intro_s = clamp(next.intro_s, SHOT_LIMITS.intro_s[0], SHOT_LIMITS.intro_s[1])
-    next.max_disparity = clamp(
-      next.max_disparity,
-      SHOT_LIMITS.max_disparity[0],
-      SHOT_LIMITS.max_disparity[1],
-    )
+    next.drift_deg = clamp(next.drift_deg, SHOT_LIMITS.drift_deg[0], SHOT_LIMITS.drift_deg[1])
+    // The UI exposes a single whip length; its mirrored intro always matches it.
+    if (patch.whip_s !== undefined) next.intro_s = next.whip_s
     this.shot = next
+    this.fadeMs = crossfadeSeconds(next) * 1000
     for (const stage of this.stages) stage.setShot(next)
   }
 
+  /** Override the derived crossfade length (used by the e2e probes). */
   setFade(ms: number): void {
     this.fadeMs = clamp(ms, 0, 1500)
   }
@@ -228,9 +290,75 @@ export class Reel {
   }
 
   next(): void {
-    if (this.peekNext() === null) return
+    this.requestTransition(this.pickNext())
+  }
+
+  previous(): void {
+    this.requestTransition(this.pickPrevious())
+  }
+
+  get shuffle(): boolean {
+    return this.shuffling
+  }
+
+  /** Toggle shuffle; turning it on hops to a random scene straight away. */
+  setShuffle(value: boolean): boolean {
+    this.shuffling = value
+    if (value && this.readyIds.length > 1) {
+      this.requestTransition(this.pickNext())
+    }
+    return this.shuffling
+  }
+
+  /** Start a transition to `target` now, skipping the rest of the current shot. */
+  private requestTransition(target: number | null): void {
+    if (target === null || target === this.index) return
+    if (this.phase === 'crossfade' || this.phase === 'loading') return
+    // Skipping while paused should play the new shot, not sit on it.
+    if (this.phase === 'paused') this.togglePause()
+
+    this.targetIndex = target
     this.forceCross = true
+    if (this.prepared && this.incomingIndex !== target) this.discardPrepared()
     this.ensurePrepared()
+  }
+
+  /** Drop a staged scene that is no longer the requested target. */
+  private discardPrepared(): void {
+    if (this.stagedStage !== null) {
+      const stage = this.stages[this.stagedStage]
+      // Never drop the resident previous scene; just stop showing it.
+      if (this.stagedStage !== this.prevStage) stage.clear()
+      stage.setOpacity(0)
+      stage.setVisible(false)
+    }
+    this.prepared = false
+    this.stagedStage = null
+    this.incomingId = null
+    this.incomingIndex = null
+  }
+
+  private pickNext(): number | null {
+    const count = this.readyIds.length
+    if (count === 0) return null
+    if (this.shuffling && count > 1) {
+      let candidate = this.index
+      for (let attempt = 0; attempt < 8 && candidate === this.index; attempt++) {
+        candidate = Math.floor(Math.random() * count)
+      }
+      return candidate
+    }
+    const next = this.index + 1
+    if (next < count) return next
+    return this.loop ? 0 : null
+  }
+
+  private pickPrevious(): number | null {
+    const count = this.readyIds.length
+    if (count === 0) return null
+    const previous = this.index - 1
+    if (previous >= 0) return previous
+    return this.loop ? count - 1 : null
   }
 
   // --------------------------------------------------------------- playback
@@ -257,6 +385,20 @@ export class Reel {
       this.buffers.delete(id)
       stage.configure(meta, this.shot)
       this.index = index
+      // A jump replaces the reel position: whichever stage was staged or fading
+      // must go, otherwise it keeps compositing over the new scene.
+      for (let i = 0; i < this.stages.length; i++) {
+        if (i === this.front) continue
+        this.stages[i].setOpacity(0)
+        this.stages[i].setVisible(false)
+      }
+      this.prepared = false
+      this.stagedStage = null
+      this.incomingId = null
+      this.incomingIndex = null
+      this.prevStage = null
+      this.prevId = null
+      this.targetIndex = null
       this.resize()
       stage.setVisible(true)
       stage.setOpacity(1)
@@ -273,73 +415,116 @@ export class Reel {
     }
   }
 
-  private peekNext(): number | null {
-    if (this.readyIds.length === 0) return null
-    const next = this.index + 1
-    if (next < this.readyIds.length) return next
-    return this.loop ? 0 : null
-  }
-
-  /** Load the next scene into the idle stage, ready for a crossfade. */
+  /** Load the requested scene (or the natural next one) into the idle stage. */
   private ensurePrepared(): void {
     if (this.preparing || this.prepared) return
-    const nextIndex = this.peekNext()
+    const nextIndex = this.targetIndex ?? this.pickNext()
     if (nextIndex === null) return
     const id = this.readyIds[nextIndex]
     if (!id) return
+
+    // Going back to the scene still resident in the previous stage costs nothing.
+    if (this.reusePrevious(nextIndex)) return
+
     this.preparing = true
     this.incomingId = id
     this.incomingIndex = nextIndex
+    const stageIndex = this.freeStage
+    const stage = this.stages[stageIndex]
 
+    let retry = false
     void (async () => {
       try {
         const meta = await this.metaFor(id)
         const buffer = await this.bufferFor(id)
-        // Guard against a jump/change while we were fetching.
-        if (this.incomingId !== id) return
-        const stage = this.incoming
+        // Superseded while fetching (the user skipped somewhere else)?
+        const superseded = this.targetIndex !== null && this.targetIndex !== nextIndex
+        if (this.incomingId !== id || superseded || this.stagedStage !== null) {
+          retry = superseded
+          return
+        }
         await stage.install(buffer)
         this.buffers.delete(id)
         stage.configure(meta, this.shot)
-        stage.setOpacity(0)
-        stage.setVisible(true)
-        // The incoming layer must sit above the outgoing one for the fade to show.
-        stage.canvas.style.zIndex = '2'
-        this.current.canvas.style.zIndex = '1'
+        this.stagedStage = stageIndex
+        this.promote(stage)
         this.resize()
         this.prepared = true
       } catch (error) {
         this.incomingId = null
+        this.targetIndex = null
         this.hooks.onError?.(`could not prepare ${id}: ${(error as Error).message}`)
       } finally {
         this.preparing = false
+        if (retry && this.targetIndex !== null) this.ensurePrepared()
       }
     })()
+  }
+
+  /** Re-show the previous scene from its still-loaded stage, no decode needed. */
+  private reusePrevious(target: number): boolean {
+    if (this.prevStage === null || this.readyIds[target] !== this.prevId) return false
+    const stage = this.stages[this.prevStage]
+    if (!stage.hasContent) return false
+
+    stage.setShot(this.shot)
+    stage.invalidateSort() // re-order for the pose it is about to show
+    this.stagedStage = this.prevStage
+    this.incomingId = this.readyIds[target] ?? null
+    this.incomingIndex = target
+    this.promote(stage)
+    this.prepared = true
+    return true
+  }
+
+  /** Make a staged stage ready to fade in above the current one. */
+  private promote(stage: Stage): void {
+    stage.setOpacity(0)
+    stage.setVisible(true)
+    stage.canvas.style.zIndex = '2'
+    this.current.canvas.style.zIndex = '1'
+    this.resize()
   }
 
   private startCrossfade(now: number): void {
     this.phase = 'crossfade'
     this.crossStart = now
     this.forceCross = false
-    this.incoming.setOpacity(0)
-    this.incoming.setVisible(true)
+    this.staged?.setOpacity(0)
+    this.staged?.setVisible(true)
     this.setScrim(0)
   }
 
   private commitCrossfade(): void {
-    const outgoing = this.current
-    outgoing.setVisible(false)
-    outgoing.setOpacity(0)
-    outgoing.clear()
+    const outgoing = this.front
+    const incoming = this.stagedStage ?? this.freeStage
 
-    this.front = 1 - this.front
+    // Free the stage that held the scene *before* the outgoing one, unless we are
+    // fading into it (that happens when going back).
+    if (this.prevStage !== null && this.prevStage !== incoming) {
+      this.stages[this.prevStage].clear()
+      this.stages[this.prevStage].setVisible(false)
+      this.stages[this.prevStage].setOpacity(0)
+    }
+
+    // Keep the outgoing scene resident so "back" can reuse it instantly.
+    this.stages[outgoing].setVisible(false)
+    this.stages[outgoing].setOpacity(0)
+
+    this.prevStage = outgoing
+    this.prevId = this.index >= 0 ? this.readyIds[this.index] ?? null : null
+    this.front = incoming
     this.current.setOpacity(1)
+    this.current.canvas.style.zIndex = '1'
     this.shotStart = this.crossStart
+    if (this.incomingIndex !== null) this.index = this.incomingIndex
+    this.stagedStage = null
     this.prepared = false
     this.incomingId = null
+    this.incomingIndex = null
+    this.targetIndex = null
     this.fallbackDip = false
     this.phase = 'playing'
-    if (this.incomingIndex !== null) this.index = this.incomingIndex
     this.hooks.onShot?.(this.current.meta, this.index, this.readyIds.length)
   }
 
@@ -388,6 +573,7 @@ export class Reel {
     const delta = this.lastFrame ? now - this.lastFrame : 16.7
     this.lastFrame = now
     this.frameMs = this.frameMs ? this.frameMs * 0.9 + delta * 0.1 : delta
+    this.updateSway(Math.min(0.1, delta / 1000))
     if (now - this.statsAt > 250) {
       this.statsAt = now
       this.fps = this.frameMs > 0 ? 1000 / this.frameMs : 0
@@ -415,12 +601,12 @@ export class Reel {
 
     if (this.phase !== 'playing') return
 
-    // Start preparing the next scene early enough for the sort to land.
+    // Stage the next scene early so a skip is a fade, not a load.
     const prepareAt = Math.max(0.1, (duration - fade - 800) / Math.max(1, duration))
     const u = (now - this.shotStart) / Math.max(1, duration)
     if (u >= prepareAt || this.forceCross) this.ensurePrepared()
 
-    const ready = this.prepared && this.incoming.sorted && this.incoming.hasTrajectory
+    const ready = this.prepared && (this.staged?.sorted ?? false) && (this.staged?.hasTrajectory ?? false)
     if ((now >= crossAt || this.forceCross) && ready) {
       this.startCrossfade(now)
       return
@@ -440,20 +626,21 @@ export class Reel {
     const fade = Math.max(1, Math.min(this.fadeMs, duration))
     const crossfading = this.phase === 'crossfade'
 
-    // The incoming stage must draw at least once for its own sort to land; it stays
+    // The staged stage must draw at least once for its own sort to land; it stays
     // invisible (opacity 0) at u=0 until the fade begins, so that costs a frame or two.
-    if (this.incoming.hasContent && this.incoming.hasTrajectory) {
+    const staged = this.staged
+    if (staged && staged.hasContent && staged.hasTrajectory) {
       if (crossfading) {
         const t = clamp((now - this.crossStart) / fade, 0, 1)
-        this.incoming.render(clamp((now - this.crossStart) / duration, 0, 1))
-        this.incoming.setOpacity(t)
-      } else if (!this.incoming.sorted) {
-        this.incoming.render(0)
+        staged.render(clamp((now - this.crossStart) / duration, 0, 1), this.sway)
+        staged.setOpacity(t)
+      } else if (!staged.sorted) {
+        staged.render(0, this.sway)
       }
     }
 
     if (this.current.hasContent) {
-      this.current.render(this.currentU(now))
+      this.current.render(this.currentU(now), this.sway)
     }
 
     if (crossfading && now - this.crossStart >= fade) this.commitCrossfade()
@@ -474,26 +661,13 @@ export class Reel {
   }
 
   private resize(): void {
-    const meta = this.current.meta
-    if (!meta) return
+    // The frame is the whole stage. Every scene is letterboxed onto its own canvas
+    // from its own metadata, so incoming and outgoing shots can have different
+    // aspect ratios without either one being stretched during the crossfade.
     const stageWidth = this.frame.parentElement?.clientWidth || window.innerWidth
     const stageHeight = this.frame.parentElement?.clientHeight || window.innerHeight
-    const aspect = meta.width / meta.height
-
-    let cssWidth = stageWidth
-    let cssHeight = cssWidth / aspect
-    if (cssHeight > stageHeight) {
-      cssHeight = stageHeight
-      cssWidth = cssHeight * aspect
-    }
-    cssWidth = Math.max(2, Math.round(cssWidth))
-    cssHeight = Math.max(2, Math.round(cssHeight))
-
-    this.frame.style.width = `${cssWidth}px`
-    this.frame.style.height = `${cssHeight}px`
-
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    for (const stage of this.stages) stage.resize(cssWidth, cssHeight, dpr)
+    for (const stage of this.stages) stage.fit(stageWidth, stageHeight, dpr)
   }
 
   /** Snapshot of everything that determines the current image (used by tests). */
@@ -524,6 +698,9 @@ export class Reel {
           }
         : null,
       scrim: this.scrim?.style.opacity ?? 'n/a',
+      fadeMs: Math.round(this.fadeMs),
+      shuffle: this.shuffling,
+      sway: { x: Number(this.sway.x.toFixed(4)), y: Number(this.sway.y.toFixed(4)) },
       stages: this.stages.map((stage, i) => ({
         index: i,
         front: i === this.front,
@@ -534,9 +711,10 @@ export class Reel {
       })),
       crossfade: {
         prepared: this.prepared,
-        incomingOpacity: this.incoming.canvas.style.opacity,
-        incomingVisible: this.incoming.canvas.style.visibility,
-        installMs: Math.round(this.incoming.lastInstallMs),
+        incomingOpacity: this.staged?.canvas.style.opacity ?? '0',
+        incomingVisible: this.staged?.canvas.style.visibility ?? 'hidden',
+        installMs: Math.round(this.staged?.lastInstallMs ?? 0),
+        previousResident: this.prevStage !== null && this.stages[this.prevStage].hasContent,
       },
     }
   }

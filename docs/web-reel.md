@@ -60,36 +60,79 @@ just under it. JS heap is flat at ~157 MB across scenes.
 
 ## Controls
 
-The transport sits at the bottom; the gear opens the reel settings. Everything applies
-live and is remembered in `localStorage`.
+The transport sits at the bottom and holds four buttons: **back**, **next**, **shuffle** and
+**settings**. Skipping jumps straight to that scene — it fades in over the current one and
+restarts the shot, it does not scrub within a shot. The scene you just left stays loaded in
+a spare stage, so going back is a straight crossfade rather than a reload (one step of
+history; skipping further back loads normally). Shuffle plays scenes in random order and
+hops to one immediately when enabled. Everything applies live and resets to the server
+defaults on reload (no client-side state is kept).
 
 | Control | Meaning |
 | --- | --- |
 | **Track orientation** | horizontal / vertical move (the two tracks the pipeline used to render) |
 | **Shot duration** | 1–12 s per scene |
-| **Whip length** | 0–2 s of accelerated tail |
-| **Whip sweep** | 0–60° of extra arc |
+| **Whip + intro** | 0–2 s of accelerated tail; the mirrored lead-in always matches it |
+| **Whip sweep** | 0–20° of extra arc (default 10°) |
 | **Whip speed-up** | how much faster the tail moves than the drift (1–40×) |
-| **Mirrored intro** | 0–1.5 s lead-in mirroring the whip (0 = off) |
-| **Parallax** | drift amplitude as a fraction of scene depth (0.01–0.2) |
-| **Crossfade length** | 0–1500 ms of dissolve between scenes (0 = hard cut) |
+| **Drift angle** | 0–20° the camera orbits before the whip (default 6°) |
 | **Render scale** | 50–100 % of the device-pixel canvas (lower = faster) |
-| Presets | `video default` reproduces the rendered clips (3 s, 7-frame whip/intro, 22°, 20×, 0.075) |
+| Presets | `video default` reproduces the rendered clips' motion (3 s, 7-frame whip/intro, 10°, 20×, 0.075) |
 
-Keyboard: `space` play/pause, `n` next scene, `s` settings, `h` hide UI, `←`/`→` seek.
+The crossfade has no control: it is always **half the whip length**, since that is the
+fastest part of the move and a short dissolve keeps the cut tight. At the default whip
+(0.23 s) the dissolve is ~117 ms.
+
+Pointer movement adds a subtle **parallax sway** on top of the track: the eye slides up to
+0.9° along the camera's right/up axes (about 15 px of near-field shift at 1200 px wide)
+and eases back to centre roughly 0.3 s after the pointer stops. It is not a camera
+control — the look-at point never moves, so the subject stays put and only the background
+drifts. The offset is applied inside `Trajectory.pose(u, sway)` and defaults to zero, so
+it cannot affect the motion-parity tests.
+
+Keyboard: `←`/`→` previous/next scene, `space` play/pause, `s` settings, `h` hide UI.
 The chrome fades out after 2.6 s of stillness and on pause.
 
 ## CLI
 
 ```
-python -m webapp.server [--host 127.0.0.1] [--port 8765] [--input input] [--cache cache]
+python -m webapp.server [--host 127.0.0.1 | --lan] [--port 8765] [--input input] [--cache cache]
                         [--legacy-ply out/input_run] [--no-legacy] [--device auto|cuda|cpu]
                         [-c checkpoint.pt] [--no-warm] [--no-watch] [--open] [-v]
 ```
 
+* `--lan` binds every interface (`0.0.0.0`) and logs the reachable URLs; the default is
+  loopback only, so nothing is exposed unless asked for.
 * `--no-legacy` ignores existing PLYs and always runs the model.
 * `--no-warm` starts with an empty queue (the watcher still fills it).
 * `--no-watch` disables the input folder watcher.
+
+### Access from another device
+
+```powershell
+uv run --extra web python -m webapp.server --lan --open
+# 22:00:09 INFO webapp: serving http://127.0.0.1:8765 ...
+# 22:00:10 INFO webapp: network: http://192.168.1.196:8765
+```
+
+Open the `network:` URL on a phone or another machine on the same network. The SPA, its
+assets, the `.splat` payloads and the SSE build feed all use relative URLs, so the same
+page works unchanged from any address.
+
+The listener is the interpreter itself, so the firewall has to allow that program inbound
+rather than the port. On this machine a rule for the uv-managed `python.exe` already exists
+on the Private and Public profiles, which is why no prompt appears. If another machine
+cannot connect, add a rule from an **elevated** PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName "ml-sharp reel" -Direction Inbound -Action Allow `
+  -Program "C:\Users\mikec\AppData\Roaming\uv\python\cpython-3.13.3-windows-x86_64-none\python.exe" `
+  -Protocol TCP -LocalPort 8765 -Profile Private
+```
+
+Using `--lan` exposes the photos in `input/` and lets anyone on the network trigger a
+rebuild; keep it to trusted networks. `uvicorn` also prints `Uvicorn running on
+http://0.0.0.0:8765`, which is the bind address, not a URL to open.
 
 ## API
 
@@ -135,12 +178,73 @@ approximate:
 The one deliberate difference is half a pixel: the renderer used `(w-1)/2` for the
 principal point, gsplat.js assumes `w/2`.
 
+### Frustum (the black-sky bug)
+
+gsplat.js defaults to a **100 m far plane**, and its vertex shader culls on the full clip
+volume — `pos2d.z > pos2d.w` is the far test. Outdoor reconstructions put sky and distant
+terrain far beyond that: 61 of the 127 cached scenes here reach past 100 m, the deepest at
+1.4 km, so everything past the near field was culled and the sky rendered black.
+
+`Stage.resize()` now sizes the frustum from the scene's own metadata:
+
+```ts
+near = max(0.05, min_depth_m * 0.05)
+far  = max(500, (max_depth_m + focus_m) * 3)
+```
+
+The splat pass writes no depth buffer (the shader hard-codes `gl_Position.z = 0`), so a much
+larger `far` costs nothing in precision. On the 1400 m scene the top third went from 100 %
+near-black to 0.1 %, and the whole valley renders.
+
+### Travel budget (the dark-speckle bug)
+
+The drift and sweep are angles, but a single image only has evidence for a narrow baseline.
+On a close-up, 16° of sweep at 1 m focus moves the camera 0.23 m; on a landscape with a
+180 m focus the *same* 16° moves it **40 m**, and disocclusion pulls in floater splats —
+dark speckles over the sky and water. CUDA renders the same artifacts at that pose, so it is
+the camera move, not the renderer.
+
+`buildTrajectory` therefore scales the drift **and** whip down together when the widest
+excursion would exceed a fraction of the scene's nearest content:
+
+```ts
+budget   = near_depth_m * 0.4                       // MAX_TRAVEL_PER_NEAR
+requested = (focus / cos(drift/2)) * sin(drift/2 + whip)
+scale     = requested > budget ? budget / requested : 1
+```
+
+Close-ups are untouched (16° at 1 m = 0.23 m against a 0.25 m budget). The landscape above
+drops to 2.2°, which is what its reconstruction can actually support: the frame went from
+32.4 dB / speckled to **41.0 dB / clean** against the CUDA reference. Requesting extreme
+angles on a close-up saturates too — 20° + 20° becomes 19.5°.
+
+### Stage reuse and the "dash" bug
+
+A stage that has already shown one scene cannot be handed another: gsplat.js keeps
+per-renderer state (compiled program uniforms, the splat texture, the sort worker) that does
+not survive the swap. The new splats arrive but are drawn at the *old* set's screen size, so
+every gaussian collapses into a few pixels and the frame looks like it is made of dashes —
+worst on frames with large, soft gaussians (a lake sky, a hazy castle). Sampling the live
+reel showed 42-53 on those scenes while the same scene in a fresh stage rendered at 6-10.
+
+Isolating it meant rendering a single scene on its own, then two, then three: the same
+splats, camera and pose produced 6-10 in a freshly built stage and 42-53 after that stage had
+carried another scene. Data, packed texture, camera, uniforms, GL state and DOM compositing
+all matched between a broken frame and a clean one — the difference was the renderer
+instance itself. A new `WebGLRenderer` on the *same canvas*, with the same splats, rendered
+correctly.
+
+`Stage.install()` therefore recycles the GL side whenever a stage is re-armed
+(`recycleRenderer()`: dispose, new renderer, new scene, reset frustum). That costs one
+renderer per scene per stage; the reel holds 16.8 ms p50 / 18.2 ms p95 with the recycle in
+the mix and a single ~125 ms hitch on the first swap.
+
 ### Crossfade
 
-The blend is a real mix of two live renders, not a fade through black. The last
-`crossfade length` of a shot overlaps the first moments of the next one: the outgoing
-scene is still in its whip while the incoming scene starts its intro, and the incoming
-canvas' opacity ramps 0 -> 1.
+The blend is a real mix of two live renders, not a fade through black. The last half-whip
+of a shot overlaps the first moments of the next one: the outgoing scene is still in its
+whip while the incoming scene starts its intro, and the incoming canvas' opacity ramps
+0 -> 1. The length is derived, not configured (`crossfadeSeconds` = `whip_s / 2`).
 
 Why two renderers instead of two splat sets in one scene: gsplat.js packs **every** splat
 of a scene into a single draw with a single depth sort (`RenderData`), and exposes no
@@ -164,6 +268,12 @@ The geometry behind that is in `web/src/stage.ts` (one surface) and `web/src/ree
   per scene while gsplat.js repacks the splats into its GPU texture (~36 MB upload).
 * **Stacking.** The incoming canvas is raised above the outgoing one, so the fade-in reveals
   it instead of hiding it behind. Roles swap on commit.
+* **Differing aspect ratios.** The stage no longer has one frame sized to the current image.
+  It fills the viewport and every stage letterboxes its own scene from its own
+  `width`/`height` metadata. A portrait shot
+  can therefore crossfade over a landscape one (or a 3:2 over a 16:9) without either render
+  being stretched, and the incoming scene keeps its correct shape as soon as it is promoted.
+  The capture probes clip the active canvas rather than the frame for the same reason.
 
 ### Verification
 
@@ -183,11 +293,24 @@ cd web; npx vitest run                                  # orbit path vs Python g
   `scripts/compare_web_frames.py` reports PSNR/SSIM plus side-by-side strips:
 
   ```
-  horizontal u0.00  37.35 dB  0.968     vertical u1.00  31.82 dB  0.959
-  horizontal u0.50  38.75 dB  0.963     vertical u0.00  36.74 dB  0.970
-  horizontal u1.00  34.74 dB  0.964     vertical u0.50  38.89 dB  0.963
-  mean 36.38 dB
+  horizontal u0.00  39.91 dB  0.972     vertical u1.00  37.42 dB  0.972
+  horizontal u0.50  40.45 dB  0.973     vertical u0.00  37.82 dB  0.972
+  horizontal u1.00  38.80 dB  0.972     vertical u0.50  40.39 dB  0.972
+  mean 39.13 dB
   ```
+
+  Run the capture against a server whose input folder holds just that one image, so the
+  target is the first scene the reel loads:
+
+  ```powershell
+  # out/one/input/20221029-DSC04075.jpg
+  python -m webapp.server --port 8769 --input out/one/input --no-watch
+  $env:REEL_URL = "http://127.0.0.1:8769/"; node web/e2e/capture.mjs out/web
+  ```
+
+  Jumping to a scene *after* others have played renders slightly differently in gsplat.js
+  (~9 dB), so captures taken that way are not comparable with the reference. The reel itself
+  never does this — skipping uses the crossfade path.
 
   The residue is blend-space (the CUDA path blends linearRGB then encodes; the browser
   blends display-encoded sRGB) and depth-sort order in heavy parallax, not geometry.

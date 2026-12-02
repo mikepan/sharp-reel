@@ -21,27 +21,27 @@ import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT))
 
 from orbit_path import orbit_eyes  # noqa: E402  (scripts/ is not a package)
 from sharp.utils.camera import create_camera_matrix  # noqa: E402
+from webapp.motion import effective_sweep  # noqa: E402
 
 # One real scene's constants (derived by webapp.motion for 20221029-DSC04075).
 SCENE = {
     "focus_m": 1.0,
-    "amp_scale": 0.7651958315056614,
-    "min_depth_m": 0.6189958453178406,
+    "near_depth_m": 0.6189958453178406,
     "f_px": 2918.462890625,
-    "width": 3000,
     "height": 2004,
 }
 
 CASES = [
-    # name            axis          duration  whip_s  angle  ratio  intro_s  disparity
-    ("default-h", "horizontal", 3.0, 7 / 30, 22.0, 20.0, 7 / 30, 0.075),
-    ("default-v", "vertical", 3.0, 7 / 30, 22.0, 20.0, 7 / 30, 0.075),
-    ("fast-h", "horizontal", 2.0, 0.4, 35.0, 12.0, 0.0, 0.12),
-    ("slow-v", "vertical", 6.0, 1.0, 10.0, 5.0, 0.5, 0.04),
-    ("no-whip-v", "vertical", 4.0, 0.2, 0.0, 1.0, 0.0, 0.06),
+    # name              axis        duration whip_s  whip_deg ratio intro_s drift_deg
+    ("default-h", "horizontal", 3.0, 7 / 30, 10.0, 20.0, 7 / 30, 6.0),
+    ("default-v", "vertical", 3.0, 7 / 30, 10.0, 20.0, 7 / 30, 6.0),
+    ("fast-h", "horizontal", 2.0, 0.4, 18.0, 12.0, 0.0, 9.0),
+    ("slow-v", "vertical", 6.0, 1.0, 8.0, 5.0, 0.5, 3.0),
+    ("no-whip-v", "vertical", 4.0, 0.2, 0.0, 1.0, 0.0, 4.0),
 ]
 
 FPS_REF = 30.0
@@ -55,7 +55,7 @@ def build_case(
     angle: float,
     ratio: float,
     intro_s: float,
-    disparity: float,
+    drift_deg: float,
 ) -> dict:
     """Reproduce exactly what scripts/render_ply.py computes for a shot."""
     n_steps = max(4, round(duration * FPS_REF))
@@ -64,7 +64,12 @@ def build_case(
     if intro_frames >= n_steps - 1:
         intro_frames = 0
 
-    amp = disparity * SCENE["amp_scale"]
+    # The arc angle is the input; shrink it if the scene cannot support the travel.
+    half_drift, whip_rad = effective_sweep(
+        SCENE["focus_m"], SCENE.get("near_depth_m"), drift_deg, angle
+    )
+    amp = SCENE["focus_m"] * math.tan(half_drift)
+    sweep_deg = math.degrees(whip_rad)  # scaled; the shot keeps the requested angle
     focus = SCENE["focus_m"]
     vertical = axis == "vertical"
 
@@ -72,7 +77,7 @@ def build_case(
         n_steps,
         amp,
         focus,
-        angle,
+        sweep_deg,
         whip_frames,
         ratio=ratio,
         vertical=vertical,
@@ -103,11 +108,11 @@ def build_case(
         "axis": axis,
         "shot": {
             "duration_s": duration,
+            "drift_deg": drift_deg,
             "whip_s": whip_s,
             "whip_deg": angle,
             "whip_ratio": ratio,
             "intro_s": intro_s,
-            "max_disparity": disparity,
         },
         "frames": n_steps,
         "stats": stats,

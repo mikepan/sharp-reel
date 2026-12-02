@@ -15,21 +15,21 @@
 export type Axis = 'horizontal' | 'vertical'
 
 export interface SceneConstants {
+  /** Distance from the eye plane to the look-at point, in metres. */
   focus_m: number
-  amp_scale: number
-  f_px: number
-  width: number
-  height: number
+  /** Depth of the closest content (0.1th percentile), in metres. */
+  near_depth_m: number
 }
 
 export interface ShotSettings {
   axis: Axis
   duration_s: number
+  /** Total arc the drift sweeps before the whip, in degrees. */
+  drift_deg: number
   whip_s: number
   whip_deg: number
   whip_ratio: number
   intro_s: number
-  max_disparity: number
 }
 
 export type Vec3 = [number, number, number]
@@ -51,21 +51,55 @@ export const FPS_REF = 30
 export const DEFAULT_SHOT: ShotSettings = {
   axis: 'horizontal',
   duration_s: 3.0,
+  drift_deg: 6,
   whip_s: 7 / 30,
-  whip_deg: 22,
+  whip_deg: 10,
   whip_ratio: 20,
   intro_s: 7 / 30,
-  max_disparity: 0.075,
 }
 
 export const SHOT_LIMITS = {
   duration_s: [1.0, 12.0],
+  drift_deg: [0.0, 20.0],
   whip_s: [0.0, 2.0],
-  whip_deg: [0.0, 60.0],
+  whip_deg: [0.0, 20.0],
   whip_ratio: [1.0, 40.0],
-  intro_s: [0.0, 1.5],
-  max_disparity: [0.01, 0.2],
+  intro_s: [0.0, 2.0],
 } as const
+
+/**
+ * The crossfade always spans half of the whip.
+ *
+ * The whip is the fastest part of the move, so a fade this short still reads as a
+ * dissolve while keeping the cut close to the outgoing scene's last frame.
+ */
+export const crossfadeSeconds = (shot: Pick<ShotSettings, 'whip_s'>): number => shot.whip_s / 2
+
+/**
+ * Maximum deflection of the pointer-driven sway, as an arc angle.
+ *
+ * Deliberately tiny: 0.9 deg shifts something at the near depth by about 1 % of the
+ * image diagonal. Expressed as an angle so the offset scales with the scene's focus
+ * distance exactly like the drift does.
+ */
+export const MOUSE_SWAY_DEG = 0.9
+
+/**
+ * Largest sideways travel a scene can support, as a fraction of its nearest content.
+ *
+ * A single-image reconstruction only has evidence for a narrow baseline: move the camera
+ * further than a fraction of the nearest surface distance and disocclusion exposes
+ * floaters and holes. Angular controls alone cannot express that — 16 deg is 0.14 m on a
+ * 1 m-focus close-up but 40 m on a 180 m-focus landscape — so the drift and whip are
+ * scaled down together when the requested arc would exceed this budget.
+ */
+export const MAX_TRAVEL_PER_NEAR = 0.4
+
+/** Normalised pointer impulse, each axis in [-1, 1]. */
+export interface Sway {
+  x: number
+  y: number
+}
 
 const clamp = (value: number, min: number, max: number) =>
   value < min ? min : value > max ? max : value
@@ -103,23 +137,40 @@ export interface Trajectory {
   readonly radius_m: number
   readonly drift_deg: number
   readonly total_deg: number
-  /** Pose at normalised progress u in [0, 1]. */
-  pose(u: number): Pose
+  /** Pose at normalised progress u in [0, 1], optionally nudged by the pointer sway. */
+  pose(u: number, sway?: Sway): Pose
 }
 
 /**
  * Build the arc for one scene + shot.
  *
- * The eye orbits `(0, 0, focus)` on a circle of radius `hypot(focus, amplitude)`,
- * starting at `-half_drift` (horizontal) / `+half_drift` (vertical) and sweeping
- * by `drift + whip_deg`, with a mirrored whip lead-in when `intro_s > 0`.
+ * The eye orbits `(0, 0, focus)` on a circle of radius `focus / cos(drift/2)`,
+ * starting at `-drift/2` (horizontal) / `+drift/2` (vertical) and sweeping by
+ * `drift + whip_deg`, with a mirrored whip lead-in when `intro_s > 0`. Because the
+ * arm only rotates, the subject keeps its size and stays centred; what changes is
+ * how much the background parallaxes behind it.
  */
 export function buildTrajectory(scene: SceneConstants, shot: ShotSettings): Trajectory {
   const focus = scene.focus_m
-  const amplitude = Math.max(0, shot.max_disparity) * scene.amp_scale
+  const driftDeg = clamp(shot.drift_deg, SHOT_LIMITS.drift_deg[0], SHOT_LIMITS.drift_deg[1])
+  const whipDeg = Math.max(0, shot.whip_deg)
+
+  // Refuse sweeps the scene cannot support: keep the widest excursion within a fraction
+  // of the nearest content, shrinking the drift and the whip together.
+  const nearDepth = scene.near_depth_m > 0 ? scene.near_depth_m : focus
+  const budget = Math.max(1e-3, nearDepth * MAX_TRAVEL_PER_NEAR)
+  const requestedHalf = (driftDeg * Math.PI) / 360
+  const requestedWhip = (whipDeg * Math.PI) / 180
+  const requestedTravel =
+    (focus / Math.cos(requestedHalf)) * Math.sin(requestedHalf + requestedWhip)
+  const travelScale = requestedTravel > budget ? budget / requestedTravel : 1
+  const halfDrift = requestedHalf * travelScale
+  const whipRad = requestedWhip * travelScale
+
+  // Half the drift angle is the arm's tilt, so the lateral offset is focus * tan(half).
+  const amplitude = focus * Math.tan(halfDrift)
   const radius = Math.hypot(focus, amplitude)
-  const halfDrift = Math.atan2(amplitude, focus)
-  const total = 2 * halfDrift + (Math.max(0, shot.whip_deg) * Math.PI) / 180
+  const total = 2 * halfDrift + whipRad
   const vertical = shot.axis === 'vertical'
 
   const duration = clamp(shot.duration_s, SHOT_LIMITS.duration_s[0], SHOT_LIMITS.duration_s[1])
@@ -165,12 +216,27 @@ export function buildTrajectory(scene: SceneConstants, shot: ShotSettings): Traj
     radius_m: radius,
     drift_deg: (2 * halfDrift * 180) / Math.PI,
     total_deg: (total * 180) / Math.PI,
-    pose(u: number): Pose {
+    pose(u: number, sway?: Sway): Pose {
       const progress = clamp(u, 0, 1) * (framesTotal - 1)
       const lower = Math.floor(progress)
       const frac = progress - lower
       const theta = thetaAtIndex(lower) * (1 - frac) + thetaAtIndex(lower + 1) * frac
-      const eye = eyeAt(theta)
+      let eye = eyeAt(theta)
+
+      if (sway && (sway.x !== 0 || sway.y !== 0)) {
+        // Slide the eye along the camera's right/down axes while still looking at the
+        // focus point, so the subject stays put and the background parallaxes.
+        const basis = cameraFromEye(eye, focus).basis
+        const gain = focus * Math.tan((MOUSE_SWAY_DEG * Math.PI) / 360)
+        const x = (sway.x > 1 ? 1 : sway.x < -1 ? -1 : sway.x) * gain
+        const y = (sway.y > 1 ? 1 : sway.y < -1 ? -1 : sway.y) * gain
+        eye = [
+          eye[0] + basis[0][0] * x + basis[0][1] * y,
+          eye[1] + basis[1][0] * x + basis[1][1] * y,
+          eye[2] + basis[2][0] * x + basis[2][1] * y,
+        ]
+      }
+
       const { quaternion, view } = cameraFromEye(eye, focus)
       return {
         eye,
@@ -258,8 +324,14 @@ export function quaternionFromRotation(m: number[][]): [number, number, number, 
   return [x / norm, y / norm, z / norm, w / norm]
 }
 
+/** The bits of a scene's metadata the pinhole maths needs. */
+export interface PinholeSource {
+  f_px: number
+  height: number
+}
+
 /** Pinhole intrinsics for a canvas of `width x height` showing a scene of `sourceHeight`. */
-export function intrinsicsForCanvas(scene: SceneConstants, width: number, height: number) {
+export function intrinsicsForCanvas(scene: PinholeSource, width: number, height: number) {
   const scale = height / scene.height
   return {
     fx: scene.f_px * scale,

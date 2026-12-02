@@ -79,12 +79,14 @@ cd ..
 uv run --extra web python -m webapp.server --open
 ```
 
+Add `--lan` to serve the reel to other devices on the network; the server logs the URL to
+open, and everything (page, splats, build feed) works unchanged from that address.
+
 Each image is converted to gaussians once and cached as a compact `.splat` payload, so
 after the first run the reel reaches its first frame in under a second and new images
 appear about a second after they are dropped into `input/`. Track orientation
-(horizontal/vertical), shot duration, whip length/sweep/speed-up, mirrored intro,
-parallax and the crossfade length between shots are live controls. See
-[docs/web-reel.md](docs/web-reel.md).
+(horizontal/vertical), shot duration, whip/intro length, sweep, speed-up and drift angle are
+live controls; the crossfade is always half the whip. See [docs/web-reel.md](docs/web-reel.md).
 
 ## Evaluation
 

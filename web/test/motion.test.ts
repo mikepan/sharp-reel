@@ -6,6 +6,7 @@ import {
   intrinsicsForCanvas,
   projectPoint,
   type Axis,
+  type PinholeSource,
   type SceneConstants,
   type ShotSettings,
 } from '../src/motion'
@@ -25,7 +26,7 @@ interface FixtureCase {
   samples: FixtureSample[]
 }
 
-const scene = fixture.scene as unknown as SceneConstants
+const scene = fixture.scene as unknown as SceneConstants & PinholeSource
 const cases = fixture.cases as unknown as FixtureCase[]
 
 const maxAbsDiff = (a: ArrayLike<number>, b: ArrayLike<number>) => {
@@ -142,12 +143,75 @@ describe('gsplat.js camera consumes our pose unchanged', () => {
   })
 })
 
+describe('pointer sway', () => {
+  const trajectory = buildTrajectory(scene, DEFAULT)
+  const intrinsics = intrinsicsForCanvas(scene, 1200, 802)
+
+  it('moves the eye but keeps the focus point dead centre', () => {
+    const target: [number, number, number] = [0, 0, scene.focus_m]
+    const plain = trajectory.pose(0.5)
+
+    for (const sway of [
+      { x: 1, y: 0 },
+      { x: 0, y: 1 },
+      { x: -0.6, y: -0.8 },
+    ]) {
+      const pose = trajectory.pose(0.5, sway)
+      const moved = Math.hypot(
+        pose.eye[0] - plain.eye[0],
+        pose.eye[1] - plain.eye[1],
+        pose.eye[2] - plain.eye[2],
+      )
+      expect(moved).toBeGreaterThan(0)
+
+      const projected = projectPoint(target, pose.view, intrinsics)
+      expect(Math.abs(projected.x - 600)).toBeLessThan(0.5)
+      expect(Math.abs(projected.y - 401)).toBeLessThan(0.5)
+    }
+  })
+
+  it('stays subtle: the nearest content shifts a couple of percent at most', () => {
+    const near: [number, number, number] = [0, 0, scene.focus_m * 0.6]
+    const atRest = projectPoint(near, trajectory.pose(0.5).view, intrinsics)
+    const deflected = projectPoint(near, trajectory.pose(0.5, { x: 1, y: 0 }).view, intrinsics)
+    const shift = Math.hypot(atRest.x - deflected.x, atRest.y - deflected.y)
+
+    expect(shift).toBeGreaterThan(2)
+    expect(shift).toBeLessThan(25)
+  })
+
+  it('does nothing at rest', () => {
+    const plain = trajectory.pose(0.4)
+    const zero = trajectory.pose(0.4, { x: 0, y: 0 })
+    expect(zero.eye).toEqual(plain.eye)
+  })
+})
+
+describe('travel budget', () => {
+  it('leaves close-ups alone', () => {
+    const closeUp = { focus_m: 1.0, near_depth_m: 0.619 }
+    const shot: ShotSettings = { ...DEFAULT, drift_deg: 6, whip_deg: 10 }
+    // 16 deg of sweep at 1 m is 0.23 m of travel, inside 40 % of the 0.62 m near depth.
+    expect(buildTrajectory(closeUp, shot).total_deg).toBeCloseTo(16, 1)
+  })
+
+  it('shrinks the sweep on a far-focus scene', () => {
+    const landscape = { focus_m: 179.6, near_depth_m: 13.9 }
+    const shot: ShotSettings = { ...DEFAULT, drift_deg: 6, whip_deg: 10 }
+    const trajectory = buildTrajectory(landscape, shot)
+    // 16 deg there would be ~40 m of travel against a 5.6 m budget.
+    expect(trajectory.total_deg).toBeLessThan(3)
+    expect(trajectory.total_deg).toBeGreaterThan(1)
+    expect(trajectory.amplitude_m).toBeLessThan(13.9 * 0.4 + 0.01)
+  })
+})
+
 const DEFAULT: ShotSettings = {
   axis: 'horizontal',
   duration_s: 3,
+  drift_deg: 6,
   whip_s: 7 / 30,
-  whip_deg: 22,
+  whip_deg: 10,
   whip_ratio: 20,
   intro_s: 7 / 30,
-  max_disparity: 0.075,
 }

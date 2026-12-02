@@ -110,6 +110,7 @@ class CacheManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self._sha_cache: dict[tuple[str, int, int], str] = {}
         self._status: dict[str, BuildStatus] = {}
+        self._manifest_cache: tuple[float, list[dict]] | None = None
 
     # ------------------------------------------------------------------ scan
     def sources(self) -> list[ImageSource]:
@@ -172,12 +173,23 @@ class CacheManager:
 
     def set_status(self, key: str, **kwargs) -> BuildStatus:
         status = self._status.setdefault(key, BuildStatus())
+        self._manifest_cache = None
         for name, value in kwargs.items():
             setattr(status, name, value)
         return status
 
-    def manifest(self) -> list[dict]:
-        """List scenes for the API: one entry per input image."""
+    def manifest(self, *, max_age: float = 1.0) -> list[dict]:
+        """List scenes for the API: one entry per input image.
+
+        Each entry reads ``meta.json`` from disk, so the result is memoised briefly:
+        with a large library the client polls this on every build event, and the scan
+        must never turn into hundreds of reads per second.
+        """
+        now = time.monotonic()
+        cached = self._manifest_cache
+        if cached is not None and now - cached[0] < max_age:
+            return cached[1]
+
         scenes = []
         for src in self.sources():
             meta = self.meta(src.key)
@@ -195,6 +207,7 @@ class CacheManager:
                     "status": status,
                 }
             )
+        self._manifest_cache = (now, scenes)
         return scenes
 
     # ----------------------------------------------------------------- build

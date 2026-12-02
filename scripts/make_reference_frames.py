@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -20,18 +21,20 @@ import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT))
 
 from orbit_path import orbit_eyes  # noqa: E402
 from sharp.utils import camera, gsplat, io  # noqa: E402
 from sharp.utils.gaussians import load_ply  # noqa: E402
+from webapp.motion import effective_sweep  # noqa: E402
 
 # Defaults from scripts/camera_config.py / camera_config.Shot
 STEPS = 90
 WHIP_FRAMES = 7
 INTRO_FRAMES = 7
-WHIP_ANGLE = 22.0
+WHIP_ANGLE = 10.0
 WHIP_RATIO = 20.0
-MAX_DISPARITY = 0.075
+DRIFT_DEG = 6.0
 MIN_FOCUS_DEPTH = 1.0
 
 
@@ -80,21 +83,19 @@ def render_frames(
 
     for axis in axes:
         vertical = axis == "vertical"
-        params = camera.TrajectoryParams(
-            type=f"track_{axis}",
-            max_disparity=MAX_DISPARITY,
-            num_steps=STEPS,
-            lookat_mode="point",
-        )
-        max_offset = camera.compute_max_offset(gaussians, params, metadata.resolution_px, f_px)
-        amplitude = float(max_offset[1] if vertical else max_offset[0])
         focus = max(MIN_FOCUS_DEPTH, model.depth_quantiles.focus)
+        # Same parameterisation as the web player: arc angles in, lateral offset out,
+        # shrunk when the scene cannot support the travel.
+        half_drift, whip_rad = effective_sweep(
+            focus, float(model.depth_quantiles.min), DRIFT_DEG, WHIP_ANGLE
+        )
+        amplitude = focus * math.tan(half_drift)
 
         eyes, stats = orbit_eyes(
             STEPS,
             amplitude,
             focus,
-            WHIP_ANGLE,
+            math.degrees(whip_rad),
             WHIP_FRAMES,
             ratio=WHIP_RATIO,
             vertical=vertical,

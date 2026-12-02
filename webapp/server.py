@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import socket
 import threading
 import time
 import webbrowser
@@ -234,7 +235,10 @@ def create_app(settings: Settings) -> FastAPI:
             "splat_bytes": BYTES_PER_SPLAT,
             "reel": {
                 "duration_s": SHOT_DEFAULTS["steps"] / SHOT_DEFAULTS["fps"],
-                "fade_ms": SHOT_DEFAULTS["xfade_frames"] / SHOT_DEFAULTS["fps"] * 1000.0,
+                # The reel keeps its own sweep defaults so tuning the mp4 pipeline
+                # does not move the web player (and vice versa).
+                "drift_deg": 6.0,
+                "whip_deg": 10.0,
                 "axis": "horizontal",
                 "loop": True,
             },
@@ -382,11 +386,37 @@ def create_app(settings: Settings) -> FastAPI:
     return app
 
 
+def lan_addresses() -> list[str]:
+    """IPv4 addresses this machine can be reached on from the local network."""
+    addresses: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.add(str(info[4][0]))
+    except OSError:
+        pass
+    # The UDP trick reports the interface the default route leaves through.
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 80))
+            addresses.add(str(probe.getsockname()[0]))
+        finally:
+            probe.close()
+    except OSError:
+        pass
+    return sorted(ip for ip in addresses if not ip.startswith(("127.", "169.254.")))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="127.0.0.1", help="bind address (loopback by default)")
+    parser.add_argument(
+        "--lan",
+        action="store_true",
+        help="listen on every interface so other devices on the network can connect",
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
         "--input", type=Path, default=ROOT / "input", help="folder of source images"
@@ -408,6 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--watch-interval", type=float, default=2.0)
     parser.add_argument("--open", action="store_true", help="open the browser once serving")
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument(
+        "--access-log",
+        action="store_true",
+        help="log every request (useful when a device cannot load the page)",
+    )
     return parser
 
 
@@ -421,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     settings = Settings(
-        host=args.host,
+        host="0.0.0.0" if args.lan else args.host,
         port=args.port,
         input_dir=args.input,
         cache_dir=args.cache,
@@ -434,15 +469,36 @@ def main(argv: list[str] | None = None) -> int:
         open_browser=args.open,
     )
     app = create_app(settings)
-    url = f"http://{settings.host}:{settings.port}"
-    LOGGER.info("serving %s (input %s, cache %s)", url, settings.input_dir, settings.cache_dir)
+    local_url = f"http://127.0.0.1:{settings.port}"
+    LOGGER.info(
+        "serving %s (input %s, cache %s)", local_url, settings.input_dir, settings.cache_dir
+    )
+    if settings.host in ("0.0.0.0", "::"):
+        addresses = lan_addresses()
+        if addresses:
+            for address in addresses:
+                LOGGER.info("network: http://%s:%d", address, settings.port)
+        else:
+            LOGGER.warning("no non-loopback IPv4 address found; only this machine can connect")
+        LOGGER.info("bound to every interface; if another device cannot connect, allow this")
+        LOGGER.info("program through the firewall on port %d", settings.port)
     if not (settings.web_dist / "index.html").exists():
         LOGGER.warning(
             "frontend not built: run `cd web && npm install && npm run build` (API only for now)"
         )
     if settings.open_browser:
-        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info", access_log=False)
+        threading.Timer(1.5, lambda: webbrowser.open(local_url)).start()
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_level="info",
+        access_log=args.access_log,
+        # Chromium reuses idle connections; if the server closes one just as the
+        # browser sends, the request is retried and can end up as
+        # ERR_TOO_MANY_RETRIES. uvicorn's 5 s default is far too trigger-happy.
+        timeout_keep_alive=65,
+    )
     return 0
 
 

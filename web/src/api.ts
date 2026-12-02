@@ -57,7 +57,13 @@ export interface ShotDefaults {
 export interface Defaults {
   shot: ShotDefaults
   splat_bytes: number
-  reel: { duration_s: number; fade_ms: number; axis: 'horizontal' | 'vertical'; loop: boolean }
+  reel: {
+    duration_s: number
+    drift_deg: number
+    whip_deg: number
+    axis: 'horizontal' | 'vertical'
+    loop: boolean
+  }
 }
 
 export interface Health {

@@ -52,7 +52,8 @@ await page.waitForFunction(() => window.__reel && window.__reel.stats.splats > 0
   timeout: 180000,
   polling: 400,
 })
-// Pause on the very first shot so the reel cannot advance under the harness.
+// Pause on the first shot. Serve a single-image input folder for a parity run so
+// this scene is the one the reference was rendered from.
 await page.waitForFunction(() => window.__reel.debugState().phase === 'playing', null, {
   timeout: 30000,
   polling: 100,
@@ -97,8 +98,13 @@ for (const axis of ['horizontal', 'vertical']) {
       throw new Error(`scene drifted: expected ${EXPECTED}, captured ${name}`)
     }
 
-    const handle = await page.$('#view-frame')
-    const box = await handle.boundingBox()
+    const box = await page.evaluate(() => {
+      const state = window.__reel.debugState()
+      const index = state.stages.findIndex((stage) => stage.front)
+      const canvas = document.querySelectorAll('#view-frame canvas')[index]
+      const rect = canvas.getBoundingClientRect()
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    })
     const file = `${EXPECTED}_${axis}_u${u.toFixed(2).replace('.', 'p')}.png`
     await page.screenshot({
       path: join(OUT, file),
