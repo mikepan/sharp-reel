@@ -1,11 +1,10 @@
 diff --git a/.gitattributes b/.gitattributes
 new file mode 100644
-index 0000000..e30da2c
+index 0000000..ec1ffa8
 --- /dev/null
 +++ b/.gitattributes
-@@ -0,0 +1,2 @@
+@@ -0,0 +1 @@
 +*.patch -text
-+
 diff --git a/.gitignore b/.gitignore
 index 49aa19b..fdebedd 100644
 --- a/.gitignore
