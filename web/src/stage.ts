@@ -25,6 +25,14 @@ import { containSize } from './layout'
 import { buildTrajectory, type ShotSettings, type Sway, type Trajectory } from './motion'
 import { splatDecoder } from './splat-decode'
 
+/**
+ * What the renderer clears to. It is only visible when the camera leaves the splat
+ * field's view cone — the whip at the end of a shot, before the crossfade lands — so
+ * it is a soft grey instead of black: the brief overrun reads as a light wipe rather
+ * than a dark flash. The letterbox around the canvas stays black.
+ */
+const BACKDROP = new Color32(64, 64, 64, 255)
+
 export class Stage {
   readonly canvas: HTMLCanvasElement
   meta: SceneMeta | null = null
@@ -50,7 +58,7 @@ export class Stage {
     this.canvas = canvas
     this.shot = { ...shot }
     this.renderer = new WebGLRenderer(canvas, [])
-    this.renderer.backgroundColor = new Color32(0, 0, 0, 255)
+    this.renderer.backgroundColor = BACKDROP
     this.canvas.style.opacity = '0'
     this.canvas.style.visibility = 'hidden'
   }
@@ -137,7 +145,7 @@ export class Stage {
       /* context already gone */
     }
     this.renderer = new WebGLRenderer(this.canvas, [])
-    this.renderer.backgroundColor = new Color32(0, 0, 0, 255)
+    this.renderer.backgroundColor = BACKDROP
     this.scene = new Scene()
     this.splat = null
     this.nearFar = [0, 0]

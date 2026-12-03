@@ -12,6 +12,7 @@ export interface BuildStatus {
 export interface SceneInfo {
   id: string
   name: string
+  folder: string
   image: string
   ready: boolean
   splats: number

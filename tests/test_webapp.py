@@ -97,6 +97,26 @@ def _make_manager(tmp_path, generator=None) -> CacheManager:
     )
 
 
+def test_sources_walk_subfolders_and_label_them(tmp_path):
+    input_dir = tmp_path / "input"
+    (input_dir / "trip" / "day2").mkdir(parents=True)
+    (input_dir / "other").mkdir()
+    make_image(input_dir / "top.png", color=(250, 250, 10))
+    make_image(input_dir / "trip" / "nested.png", color=(200, 10, 30))
+    make_image(input_dir / "trip" / "day2" / "deeper.png", color=(30, 10, 200))
+    # Same filename as trip/nested.png, different content.
+    make_image(input_dir / "other" / "nested.png", color=(10, 200, 30))
+
+    manager = CacheManager(tmp_path / "cache", input_dir, prefer_legacy=False)
+    sources = manager.sources()
+
+    labels = [src.display for src in sources]
+    assert labels == ["other/nested", "top", "trip/day2/deeper", "trip/nested"]
+    assert sources[0].stem == "nested" and sources[0].folder == "other"
+    assert sources[1].folder == ""
+    assert len({src.key for src in sources}) == 4
+
+
 def test_cache_build_writes_expected_files(tmp_path):
     calls = []
 

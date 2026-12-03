@@ -44,14 +44,26 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
 
 @dataclass(frozen=True)
 class ImageSource:
-    """One input photograph and its cache key."""
+    """One input photograph and its cache key.
+
+    Images are found recursively, so ``label`` carries the path inside the input folder
+    ("trip/day2/DSC0001") to keep two files with the same name apart; top-level images
+    keep their bare stem. ``stem`` stays the bare filename because legacy PLY outputs are
+    looked up by it.
+    """
 
     path: Path
     sha256: str
+    label: str = ""
+    folder: str = ""
 
     @property
     def stem(self) -> str:
         return self.path.stem
+
+    @property
+    def display(self) -> str:
+        return self.label or self.path.stem
 
     @property
     def key(self) -> str:
@@ -146,7 +158,10 @@ class CacheManager:
             if sha is None:
                 sha = sha256_file(path)
                 self._sha_cache[memo_key] = sha
-            out.append(ImageSource(path=path, sha256=sha))
+            relative = path.relative_to(self.input_dir)
+            label = "/".join(relative.with_suffix("").parts)
+            folder = "/".join(relative.parent.parts) if relative.parent.parts != (".",) else ""
+            out.append(ImageSource(path=path, sha256=sha, label=label, folder=folder))
         return out
 
     def entry_dir(self, key: str) -> Path:
@@ -201,7 +216,8 @@ class CacheManager:
             scenes.append(
                 {
                     "id": src.key,
-                    "name": src.stem,
+                    "name": src.display,
+                    "folder": src.folder,
                     "image": src.path.name,
                     "ready": meta is not None,
                     "splats": int(meta["splats"]) if meta else 0,
@@ -301,7 +317,8 @@ class CacheManager:
         meta = {
             "version": CACHE_VERSION,
             "key": src.key,
-            "name": src.stem,
+            "name": src.display,
+            "folder": src.folder,
             "image": src.path.name,
             "sha256": src.sha256,
             "origin": prepared.origin,

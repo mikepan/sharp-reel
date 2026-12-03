@@ -82,7 +82,7 @@ def enqueue(state: State, src: ImageSource, *, force: bool = False) -> bool:
     state.queued.add(src.key)
     state.cache.set_status(src.key, state="queued", progress=0.0, message="queued")
     state.queue.put_nowait((src, force))
-    state.broker.publish({"type": "build", "id": src.key, "name": src.stem, "state": "queued"})
+    state.broker.publish({"type": "build", "id": src.key, "name": src.display, "state": "queued"})
     return True
 
 
@@ -95,21 +95,21 @@ async def _finish(state: State, src: ImageSource, prepared: object) -> None:
             {
                 "type": "build",
                 "id": src.key,
-                "name": src.stem,
+                "name": src.display,
                 "state": "ready",
                 "splats": meta["splats"],
                 "meta": _meta_summary(meta),
             }
         )
-        LOGGER.info("ready %s (%s splats)", src.stem, f"{meta['splats']:,}")
+        LOGGER.info("ready %s (%s splats)", src.display, f"{meta['splats']:,}")
     except Exception as error:  # keep the server alive, report the failure
-        LOGGER.exception("build failed for %s", src.stem)
+        LOGGER.exception("build failed for %s", src.display)
         state.cache.set_status(src.key, state="error", error=str(error))
         state.broker.publish(
             {
                 "type": "build",
                 "id": src.key,
-                "name": src.stem,
+                "name": src.display,
                 "state": "error",
                 "error": str(error),
             }
@@ -130,19 +130,19 @@ async def _worker(state: State) -> None:
     while True:
         src, force = await state.queue.get()
         state.broker.publish(
-            {"type": "build", "id": src.key, "name": src.stem, "state": "building"}
+            {"type": "build", "id": src.key, "name": src.display, "state": "building"}
         )
         state.cache.set_status(src.key, state="building", progress=0.2, message="prediction")
         try:
             prepared = await asyncio.to_thread(state.cache.prepare, src, force=force)
         except Exception as error:  # keep the server alive, report the failure
-            LOGGER.exception("build failed for %s", src.stem)
+            LOGGER.exception("build failed for %s", src.display)
             state.cache.set_status(src.key, state="error", error=str(error))
             state.broker.publish(
                 {
                     "type": "build",
                     "id": src.key,
-                    "name": src.stem,
+                    "name": src.display,
                     "state": "error",
                     "error": str(error),
                 }
@@ -158,7 +158,7 @@ async def _worker(state: State) -> None:
                 {
                     "type": "build",
                     "id": src.key,
-                    "name": src.stem,
+                    "name": src.display,
                     "state": "ready",
                     "splats": int(meta.get("splats", 0)),
                     "meta": _meta_summary(meta),
