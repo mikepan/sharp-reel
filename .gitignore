@@ -123,6 +123,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
@@ -163,7 +165,14 @@ cython_debug/
 
 .DS_STORE
 *.pt
+*.ckpt
+*.safetensors
 .aider*
+
+# editor / local scratch
+.vscode/
+.idea/
+/scratch/
 
 # local pipeline outputs
 /out/

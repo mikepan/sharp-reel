@@ -9,15 +9,11 @@ from __future__ import annotations
 import dataclasses
 from typing import Literal, NamedTuple
 
-import numpy as np
 import torch
 
 from .gaussians import Gaussians3D
 from .linalg import eyes
 
-TrajetoryType = Literal[
-    "swipe", "shake", "rotate", "rotate_forward", "track_horizontal", "track_vertical"
-]
 LookAtMode = Literal["point", "ahead"]
 
 
@@ -37,220 +33,6 @@ class FocusRange(NamedTuple):
     min: float
     focus: float
     max: float
-
-
-@dataclasses.dataclass
-class TrajectoryParams:
-    """Parameters for trajectory."""
-
-    type: TrajetoryType = "rotate_forward"
-    lookat_mode: LookAtMode = "point"
-    max_disparity: float = 0.08
-    max_zoom: float = 0.15
-    distance_m: float = 0.0
-    num_steps: int = 60
-    num_repeats: int = 1
-
-
-def compute_max_offset(
-    scene: Gaussians3D,
-    params: TrajectoryParams,
-    resolution_px: tuple[int, int],
-    f_px: float,
-) -> np.ndarray:
-    """Compute the maximum offset for camera along X/Y/Z axis."""
-    scene_points = scene.mean_vectors
-    extrinsics = torch.eye(4).to(scene_points.device)
-    min_depth, _, _ = _compute_depth_quantiles(scene_points, extrinsics)
-
-    r_px = resolution_px
-    diagonal = np.sqrt((r_px[0] / f_px) ** 2 + (r_px[1] / f_px) ** 2)
-    max_lateral_offset_m = params.max_disparity * diagonal * min_depth
-
-    max_medial_offset_m = params.max_zoom * min_depth
-    max_offset_xyz_m = np.array([max_lateral_offset_m, max_lateral_offset_m, max_medial_offset_m])
-
-    return max_offset_xyz_m
-
-
-def create_eye_trajectory(
-    scene: Gaussians3D,
-    params: TrajectoryParams,
-    resolution_px: tuple[int, int],
-    f_px: float,
-) -> list[torch.Tensor]:
-    """Create eye trajectory for trajectory type."""
-    max_offset_xyz_m = compute_max_offset(
-        scene,
-        params,
-        resolution_px,
-        f_px,
-    )
-    # We place the eye trajectory at z=distance plane (default=0),
-    # assuming portal plane is placed at z=natural_distance.
-    if params.type == "swipe":
-        return create_eye_trajectory_swipe(
-            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
-        )
-    elif params.type == "shake":
-        return create_eye_trajectory_shake(
-            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
-        )
-    elif params.type == "rotate":
-        return create_eye_trajectory_rotate(
-            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
-        )
-    elif params.type == "rotate_forward":
-        return create_eye_trajectory_rotate_forward(
-            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
-        )
-    elif params.type == "track_horizontal":
-        return create_eye_trajectory_track_horizontal(
-            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
-        )
-    elif params.type == "track_vertical":
-        return create_eye_trajectory_track_vertical(
-            max_offset_xyz_m, params.distance_m, params.num_steps, params.num_repeats
-        )
-    else:
-        raise ValueError(f"Invalid trajectory type {params.type}.")
-
-
-def create_eye_trajectory_swipe(
-    offset_xyz_m: np.ndarray,
-    distance_m: float,
-    num_steps: int,
-    num_repeats: int,
-) -> list[torch.Tensor]:
-    """Create a left to right swipe trajectory."""
-    offset_x_m, _, _ = offset_xyz_m
-    eye_positions = [
-        torch.tensor([x, 0, distance_m], dtype=torch.float32)
-        for x in np.linspace(-offset_x_m, offset_x_m, num_steps)
-    ]
-    return eye_positions * num_repeats
-
-
-def create_eye_trajectory_shake(
-    offset_xyz_m: np.ndarray,
-    distance_m: float,
-    num_steps: int,
-    num_repeats: int,
-) -> list[torch.Tensor]:
-    """Create a left right shake followed by an up down shake trajectory."""
-    num_steps_total = num_steps * num_repeats
-    num_steps_horizontal = num_steps_total // 2
-    num_steps_vertical = num_steps_total - num_steps_horizontal
-
-    offset_x_m, offset_y_m, _ = offset_xyz_m
-    eye_positions: list[torch.Tensor] = []
-    eye_positions.extend(
-        torch.tensor(
-            [offset_x_m * np.sin(2 * np.pi * t), 0.0, distance_m],
-            dtype=torch.float32,
-        )
-        for t in np.linspace(0, num_repeats, num_steps_horizontal)
-    )
-    eye_positions.extend(
-        torch.tensor(
-            [0.0, offset_y_m * np.sin(2 * np.pi * t), distance_m],
-            dtype=torch.float32,
-        )
-        for t in np.linspace(0, num_repeats, num_steps_vertical)
-    )
-
-    return eye_positions
-
-
-def create_eye_trajectory_rotate(
-    offset_xyz_m: np.ndarray,
-    distance_m: float,
-    num_steps: int,
-    num_repeats: int,
-) -> list[torch.Tensor]:
-    """Create a rotating trajectory."""
-    num_steps_total = num_steps * num_repeats
-    offset_x_m, offset_y_m, _ = offset_xyz_m
-    eye_positions = [
-        torch.tensor(
-            [
-                offset_x_m * np.sin(2 * np.pi * t),
-                offset_y_m * np.cos(2 * np.pi * t),
-                distance_m,
-            ],
-            dtype=torch.float32,
-        )
-        for t in np.linspace(0, num_repeats, num_steps_total)
-    ]
-
-    return eye_positions
-
-
-def create_eye_trajectory_rotate_forward(
-    offset_xyz_m: np.ndarray,
-    distance_m: float,
-    num_steps: int,
-    num_repeats: int,
-) -> list[torch.Tensor]:
-    """Create a rotating trajectory."""
-    num_steps_total = num_steps * num_repeats
-    offset_x_m, _, offset_z_m = offset_xyz_m
-    eye_positions = [
-        torch.tensor(
-            [
-                offset_x_m * np.sin(2 * np.pi * t),
-                0.0,
-                distance_m + offset_z_m * (1.0 - np.cos(2 * np.pi * t)) / 2,
-            ],
-            dtype=torch.float32,
-        )
-        for t in np.linspace(0, num_repeats, num_steps_total)
-    ]
-
-    return eye_positions
-
-
-def create_eye_trajectory_track_horizontal(
-    offset_xyz_m: np.ndarray,
-    distance_m: float,
-    num_steps: int,
-    num_repeats: int,
-) -> list[torch.Tensor]:
-    """Slide the camera left to right at a fixed height and depth.
-
-    Unlike `swipe`, which also moves the eye, this is a pure lateral dolly: the
-    eye keeps looking at the same focus point (see `PinholeCameraModel`), so the
-    subject is locked in the middle of frame while the background parallaxes.
-    The move is one-way: the first frame sits at the left extreme, the last at
-    the right extreme, travelling at constant speed.
-    """
-    offset_x_m, _, _ = offset_xyz_m
-    eye_positions = [
-        torch.tensor([x, 0.0, distance_m], dtype=torch.float32)
-        for x in np.linspace(-offset_x_m, offset_x_m, num_steps)
-    ]
-    return eye_positions * num_repeats
-
-
-def create_eye_trajectory_track_vertical(
-    offset_xyz_m: np.ndarray,
-    distance_m: float,
-    num_steps: int,
-    num_repeats: int,
-) -> list[torch.Tensor]:
-    """Crane/jib move: lower the camera, then raise it, at fixed depth.
-
-    The focus point is unchanged, so the camera tilts slightly to keep the
-    subject centred as it rises. This is a one-way move: the first frame sits at
-    the bottom extreme, the last at the top. Note that y points down (OpenCV
-    convention), so the sweep runs from +offset down to -offset.
-    """
-    _, offset_y_m, _ = offset_xyz_m
-    eye_positions = [
-        torch.tensor([0.0, y, distance_m], dtype=torch.float32)
-        for y in np.linspace(offset_y_m, -offset_y_m, num_steps)
-    ]
-    return eye_positions * num_repeats
 
 
 def create_camera_model(
@@ -400,10 +182,6 @@ class PinholeCameraModel:
         )
         return camera_info
 
-    def set_screen_extrinsics(self, new_value: torch.Tensor) -> None:
-        """Modify the default extrinsics."""
-        self.screen_extrinsics = new_value
-        self.depth_quantiles = _compute_depth_quantiles(self._scene_points, self.screen_extrinsics)
 
 
 def get_screen_resolution_px_from_input(width: int, height: int) -> tuple[int, int]:

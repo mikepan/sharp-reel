@@ -24,12 +24,9 @@ from sharp.utils import io
 from sharp.utils import logging as logging_utils
 from sharp.utils.gaussians import (
     Gaussians3D,
-    SceneMetaData,
     save_ply,
     unproject_gaussians,
 )
-
-from .render import render_gaussians
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +45,7 @@ DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh
     "-o",
     "--output-path",
     type=click.Path(path_type=Path, file_okay=False),
-    help="Path to save the predicted Gaussians and renderings.",
+    help="Path to save the predicted Gaussians.",
     required=True,
 )
 @click.option(
@@ -58,13 +55,6 @@ DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh
     default=None,
     help="Path to the .pt checkpoint. If not provided, downloads the default model automatically.",
     required=False,
-)
-@click.option(
-    "--render/--no-render",
-    "with_rendering",
-    is_flag=True,
-    default=False,
-    help="Whether to render trajectory for checkpoint.",
 )
 @click.option(
     "--device",
@@ -77,7 +67,6 @@ def predict_cli(
     input_path: Path,
     output_path: Path,
     checkpoint_path: Path,
-    with_rendering: bool,
     device: str,
     verbose: bool,
 ):
@@ -116,10 +105,6 @@ def predict_cli(
             device = "cpu"
     LOGGER.info("Using device %s", device)
 
-    if with_rendering and device != "cuda":
-        LOGGER.warning("Can only run rendering with gsplat on CUDA. Rendering is disabled.")
-        with_rendering = False
-
     # Load or download checkpoint
     if checkpoint_path is None:
         LOGGER.info("No checkpoint provided. Downloading default model from %s", DEFAULT_MODEL_URL)
@@ -139,29 +124,10 @@ def predict_cli(
         LOGGER.info("Processing %s", image_path)
         image, _, f_px = io.load_rgb(image_path)
         height, width = image.shape[:2]
-        intrinsics = torch.tensor(
-            [
-                [f_px, 0, (width - 1) / 2.0, 0],
-                [0, f_px, (height - 1) / 2.0, 0],
-                [0, 0, 1, 0],
-                [0, 0, 0, 1],
-            ],
-            device=device,
-            dtype=torch.float32,
-        )
         gaussians = predict_image(gaussian_predictor, image, f_px, torch.device(device))
 
         LOGGER.info("Saving 3DGS to %s", output_path)
         save_ply(gaussians, f_px, (height, width), output_path / f"{image_path.stem}.ply")
-
-        if with_rendering:
-            # NB: str-concatenate instead of Path.with_suffix: names like
-            # "Qwen_image_2.1_00008" would otherwise lose ".1_00008" as a suffix.
-            output_video_path = output_path / f"{image_path.stem}.mp4"
-            LOGGER.info("Rendering trajectory to %s", output_video_path)
-
-            metadata = SceneMetaData(intrinsics[0, 0].item(), (width, height), "linearRGB")
-            render_gaussians(gaussians, metadata, output_video_path)
 
 
 @torch.no_grad()

@@ -223,12 +223,12 @@ def test_motion_constants_match_camera_utils():
     metadata = SceneMetaData(1000.0, (3000, 2004), "linearRGB")
     constants = scene_motion_constants(gaussians, metadata, min_focus_depth=1.0)
 
-    params = camera_utils.TrajectoryParams(max_disparity=1.0, num_steps=90)
-    expected = camera_utils.compute_max_offset(
-        gaussians, params, metadata.resolution_px, metadata.focal_length_px
+    quantiles = camera_utils._compute_depth_quantiles(
+        gaussians.mean_vectors[0], torch.eye(4)
     )
+    expected = quantiles.min * math.hypot(3000 / 1000, 2004 / 1000)
 
-    assert constants["amp_scale"] == pytest.approx(float(expected[0]), rel=1e-6)
+    assert constants["amp_scale"] == pytest.approx(expected, rel=1e-6)
     assert constants["focus_m"] == pytest.approx(1.0)  # floor applies
     assert constants["diagonal"] == pytest.approx(math.hypot(3000 / 1000, 2004 / 1000))
 

@@ -2,7 +2,10 @@
 
 Run with::
 
-    uv run python -m webapp.server --port 8765 --open
+    uv run python -m webapp.server
+
+By default it listens on every interface at port 8080 and logs the reachable
+URLs. ``--local`` restricts it to 127.0.0.1, and ``--open`` opens a browser.
 """
 
 from __future__ import annotations
@@ -40,8 +43,8 @@ WEB_DIST = ROOT / "web" / "dist"
 class Settings:
     """Server configuration."""
 
-    host: str = "127.0.0.1"
-    port: int = 8765
+    host: str = "0.0.0.0"
+    port: int = 8080
     input_dir: Path = ROOT / "input"
     cache_dir: Path = ROOT / "cache"
     legacy_ply_dir: Path | None = ROOT / "out" / "input_run"
@@ -70,6 +73,7 @@ class State:
     builds_done: int = 0
 
     def sources_by_key(self) -> dict[str, ImageSource]:
+        """Map every current cache key to its input image."""
         return {src.key: src for src in self.cache.sources()}
 
 
@@ -194,9 +198,25 @@ async def _watcher(state: State) -> None:
             enqueue(state, src)
 
 
+def _quiet_client_disconnects(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+    """Drop the proactor transport noise Windows logs when a client hangs up.
+
+    A browser tab closing or a laptop changing network resets the keep-alive socket, and
+    the proactor transport then raises ``ConnectionResetError`` inside its own callback.
+    asyncio logs that as an unhandled error even though nothing is wrong; every other
+    exception still goes to the default handler.
+    """
+    error = context.get("exception")
+    if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return
+    loop.default_exception_handler(context)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Run the build workers and the input watcher for the app's lifetime."""
     state: State = app.state.dsh
+    asyncio.get_running_loop().set_exception_handler(_quiet_client_disconnects)
     workers = max(1, state.settings.build_workers)
     tasks = [asyncio.create_task(_worker(state)) for _ in range(workers)]
     tasks.append(asyncio.create_task(_watcher(state)))
@@ -286,10 +306,10 @@ def create_app(settings: Settings) -> FastAPI:
             "shot": SHOT_DEFAULTS,
             "splat_bytes": BYTES_PER_SPLAT,
             "reel": {
-                "duration_s": SHOT_DEFAULTS["steps"] / SHOT_DEFAULTS["fps"],
-                # The reel keeps its own sweep defaults so tuning the mp4 pipeline
-                # does not move the web player (and vice versa).
-                "drift_deg": 6.0,
+                # The reel keeps its own duration/sweep defaults so tuning the mp4
+                # pipeline does not move the web player (and vice versa).
+                "duration_s": 4.0,
+                "drift_deg": 5.0,
                 "whip_deg": 10.0,
                 "axis": "horizontal",
                 "loop": True,
@@ -440,16 +460,24 @@ def lan_addresses() -> list[str]:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Return the command-line argument parser."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--host", default="127.0.0.1", help="bind address (loopback by default)")
+    parser.add_argument(
+        "--host", default="0.0.0.0", help="bind address (every interface by default)"
+    )
     parser.add_argument(
         "--lan",
         action="store_true",
-        help="listen on every interface so other devices on the network can connect",
+        help="listen on every interface (the default; kept for compatibility)",
     )
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="listen on 127.0.0.1 only, so other devices on the network cannot connect",
+    )
+    parser.add_argument("--port", type=int, default=8080)
     parser.add_argument(
         "--input", type=Path, default=ROOT / "input", help="folder of source images"
     )
@@ -490,6 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse arguments, build the app and serve it with uvicorn."""
     import uvicorn
 
     args = build_parser().parse_args(argv)
@@ -499,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     settings = Settings(
-        host="0.0.0.0" if args.lan else args.host,
+        host="127.0.0.1" if args.local else ("0.0.0.0" if args.lan else args.host),
         port=args.port,
         input_dir=args.input,
         cache_dir=args.cache,

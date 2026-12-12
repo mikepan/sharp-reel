@@ -19,6 +19,9 @@
 
       <div id="scrim"></div>
 
+      <!-- Film grain: above the picture, below every piece of chrome. -->
+      <div id="grain-layer"></div>
+
       <div id="state" class="state">
         <div class="state-title" id="state-title">starting</div>
         <div class="state-detail" id="state-detail"></div>
@@ -60,8 +63,8 @@
         </div>
 
         <div class="field">
-          <label for="duration">shot duration <output id="out-duration">3.0 s</output></label>
-          <input id="duration" type="range" min="1" max="12" step="0.1" value="3" />
+          <label for="duration">shot duration <output id="out-duration">4.0 s</output></label>
+          <input id="duration" type="range" min="1" max="12" step="0.1" value="4" />
         </div>
 
         <div class="field">
@@ -80,8 +83,8 @@
         </div>
 
         <div class="field">
-          <label for="drift">drift angle <output id="out-drift">6.0°</output></label>
-          <input id="drift" type="range" min="0" max="20" step="0.5" value="6" />
+          <label for="drift">drift angle <output id="out-drift">5.0°</output></label>
+          <input id="drift" type="range" min="0" max="20" step="0.5" value="5" />
         </div>
 
         <div class="field">
@@ -89,17 +92,28 @@
           <input id="quality" type="range" min="0.5" max="1" step="0.05" value="1" />
         </div>
 
+        <div class="field">
+          <label for="grain">film grain <output id="out-grain">5%</output></label>
+          <input id="grain" type="range" min="0" max="0.3" step="0.01" value="0.05" />
+        </div>
+
+        <div class="field">
+          <label for="grain-size">grain size <output id="out-grain-size">1.0 px</output></label>
+          <input id="grain-size" type="range" min="1" max="6" step="0.5" value="1" />
+        </div>
+
         <div class="field inline">
           <label class="check"><input id="loop" type="checkbox" checked /> loop reel</label>
           <label class="check"><input id="hide-ui" type="checkbox" /> hide UI</label>
+          <label class="check"><input id="pointer-sway" type="checkbox" /> pointer parallax</label>
         </div>
 
         <div class="field">
           <label>presets</label>
           <div class="presets">
-            <button data-preset="video">video default</button>
-            <button data-preset="slow">slow drift</button>
-            <button data-preset="snap">snappy whip</button>
+            <button data-preset="default">default</button>
+            <button data-preset="slow">slow</button>
+            <button data-preset="fast">fast</button>
           </div>
         </div>
 

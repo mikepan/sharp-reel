@@ -4,7 +4,8 @@ Everything here mirrors ``src/sharp/utils/camera.py`` exactly:
 
 * ``focus_m``  = ``max(min_focus_depth, 10th percentile depth)``
 * ``amp_scale``= ``image_diagonal * min_depth``, the lateral offset at
-  ``max_disparity == 1.0`` — kept for the offline renderer's screen-space budget
+  ``max_disparity == 1.0`` — kept for consumers that want the older
+  screen-space parameterisation
 * the eye orbits ``(0, 0, focus_m)`` on an arc whose half-angle is the drift
 
 The web player drives the drift as an angle (``drift_deg``) and derives the offset
@@ -47,7 +48,6 @@ def _load_shot_defaults() -> dict:
         "whip_angle": shot.whip_angle,
         "whip_ratio": shot.whip_ratio,
         "min_focus_depth": shot.min_focus_depth,
-        "xfade_frames": shot.xfade_frames,
     }
 
 

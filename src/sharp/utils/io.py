@@ -9,15 +9,11 @@ from __future__ import annotations
 import io
 import logging
 from pathlib import Path
-from typing import IO, Any, Protocol
+from typing import IO, Any
 
-import imageio.v2 as iio
 import numpy as np
 import pillow_heif
-import torch
 from PIL import ExifTags, Image, TiffTags
-
-from .vis import METRIC_DEPTH_MAX_CLAMP_METER, colorize_depth
 
 LOGGER = logging.getLogger(__name__)
 
@@ -158,57 +154,3 @@ def get_supported_image_extensions(with_heic: bool = True) -> list[str]:
 
     supported_extensions_upper = {ex.upper() for ex in supported_extensions}
     return list(supported_extensions | supported_extensions_upper)
-
-
-def get_supported_video_extensions():
-    """Return supported video extensions."""
-    supported_extensions = {".mp4", ".mov"}
-    supported_extensions_upper = {ext.upper() for ext in supported_extensions}
-    return list(supported_extensions | supported_extensions_upper)
-
-
-class OutputWriter(Protocol):
-    """Protocol for writing output to disk."""
-
-    def add_frame(self, image: torch.Tensor, depth: torch.Tensor) -> None:
-        """Add a single frame to output."""
-        ...
-
-    def close(self) -> None:
-        """Finish writing."""
-        ...
-
-
-class VideoWriter(OutputWriter):
-    """Output writer for video output."""
-
-    def __init__(self, output_path: Path, fps: float = 30.0, render_depth: bool = True) -> None:
-        """Initialize VideoWriter."""
-        output_path.parent.mkdir(exist_ok=True, parents=True)
-        self.output_path = output_path
-        self.image_writer = iio.get_writer(output_path, fps=fps)
-
-        self.max_depth_estimate = None
-        self.depth_writer = None
-        if render_depth:
-            self.depth_writer = iio.get_writer(output_path.with_suffix(".depth.mp4"), fps=fps)
-
-    def add_frame(self, image: torch.Tensor, depth: torch.Tensor) -> None:
-        """Add a single frame to output."""
-        image_np = image.detach().cpu().numpy()
-        self.image_writer.append_data(image_np)
-
-        if self.depth_writer is not None:
-            if self.max_depth_estimate is None:
-                self.max_depth_estimate = depth.max().item()
-
-            colored_depth_pt = colorize_depth(
-                depth,
-                min(self.max_depth_estimate, METRIC_DEPTH_MAX_CLAMP_METER),  # type: ignore[call-overload]
-            )
-            colored_depth_np = colored_depth_pt.squeeze(0).permute(1, 2, 0).cpu().numpy()
-            self.depth_writer.append_data(colored_depth_np)
-
-    def close(self):
-        """Finish writing."""
-        self.image_writer.close()

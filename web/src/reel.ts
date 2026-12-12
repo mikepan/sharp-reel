@@ -110,6 +110,8 @@ export class Reel {
   private readonly sway: Sway = { x: 0, y: 0 }
   private readonly swayTarget: Sway = { x: 0, y: 0 }
   private lastPointer: { x: number; y: number } | null = null
+  /** Opt-in: without it the pointer leaves the frame completely still. */
+  private swayEnabled = false
 
   constructor(
     frame: HTMLElement,
@@ -130,6 +132,7 @@ export class Reel {
 
   /** Turn pointer motion into a normalised impulse; stillness is handled by the decay. */
   private onPointerMove = (event: PointerEvent): void => {
+    if (!this.swayEnabled) return
     if (this.lastPointer === null) {
       this.lastPointer = { x: event.clientX, y: event.clientY }
       return
@@ -308,6 +311,22 @@ export class Reel {
       this.requestTransition(this.pickNext())
     }
     return this.shuffling
+  }
+
+  get pointerSway(): boolean {
+    return this.swayEnabled
+  }
+
+  /** Turn the pointer parallax on or off; off eases any live offset back to centre. */
+  setPointerSway(enabled: boolean): boolean {
+    this.swayEnabled = enabled
+    // Forget the reference point so the first move after enabling is not a jump.
+    this.lastPointer = null
+    if (!enabled) {
+      this.swayTarget.x = 0
+      this.swayTarget.y = 0
+    }
+    return this.swayEnabled
   }
 
   /** Start a transition to `target` now, skipping the rest of the current shot. */
@@ -700,6 +719,7 @@ export class Reel {
       scrim: this.scrim?.style.opacity ?? 'n/a',
       fadeMs: Math.round(this.fadeMs),
       shuffle: this.shuffling,
+      pointerSway: this.swayEnabled,
       sway: { x: Number(this.sway.x.toFixed(4)), y: Number(this.sway.y.toFixed(4)) },
       stages: this.stages.map((stage, i) => ({
         index: i,

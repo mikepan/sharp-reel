@@ -47,11 +47,16 @@ export interface Pose {
 
 export const FPS_REF = 30
 
-/** Mirrors `scripts/camera_config.py` defaults (3 s clip, 7-frame whip/intro). */
+/**
+ * The reel's default shot, and the fallback when `/api/defaults` is unreachable.
+ *
+ * The whip/intro still mirror `scripts/camera_config.py`; the duration and drift are
+ * the viewer's own choice.
+ */
 export const DEFAULT_SHOT: ShotSettings = {
   axis: 'horizontal',
-  duration_s: 3.0,
-  drift_deg: 6,
+  duration_s: 4.0,
+  drift_deg: 5,
   whip_s: 7 / 30,
   whip_deg: 10,
   whip_ratio: 20,

@@ -305,7 +305,10 @@ def main() -> int:
     if code != 0:
         print(f"  ! build failed (exit {code})")
         return code
-    print("\ndone. `uv run sharp predict --render` now runs on GPU with no compiler on PATH.")
+    print(
+        "\ndone. `uv run python scripts/render_reference.py` now runs on GPU with no "
+        "compiler on PATH."
+    )
     return 0
 
 

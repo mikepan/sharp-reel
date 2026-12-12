@@ -1,6 +1,7 @@
 import './styles.css'
 
 import { subscribeEvents, type SceneInfo } from './api'
+import { Grain } from './grain'
 import { DEFAULT_SHOT, type ShotSettings } from './motion'
 import { Reel, type ReelStats } from './reel'
 
@@ -37,8 +38,11 @@ const whipAngle = $<HTMLInputElement>('whip-angle')
 const whipRatio = $<HTMLInputElement>('whip-ratio')
 const drift = $<HTMLInputElement>('drift')
 const quality = $<HTMLInputElement>('quality')
+const grainIntensity = $<HTMLInputElement>('grain')
+const grainSize = $<HTMLInputElement>('grain-size')
 const loop = $<HTMLInputElement>('loop')
 const hideUi = $<HTMLInputElement>('hide-ui')
+const pointerSway = $<HTMLInputElement>('pointer-sway')
 
 const outDuration = $<HTMLOutputElement>('out-duration')
 const outWhip = $<HTMLOutputElement>('out-whip')
@@ -46,6 +50,8 @@ const outWhipAngle = $<HTMLOutputElement>('out-whip-angle')
 const outWhipRatio = $<HTMLOutputElement>('out-whip-ratio')
 const outDrift = $<HTMLOutputElement>('out-drift')
 const outQuality = $<HTMLOutputElement>('out-quality')
+const outGrain = $<HTMLOutputElement>('out-grain')
+const outGrainSize = $<HTMLOutputElement>('out-grain-size')
 
 const reel = new Reel(frame, [canvasA, canvasB, canvasC], {
   onScenes: (scenes, queued) => updateSceneSummary(scenes, queued),
@@ -69,6 +75,8 @@ const reel = new Reel(frame, [canvasA, canvasB, canvasC], {
 
 document.title = 'SHARP · live reel'
 ;(window as unknown as { __reel: Reel }).__reel = reel
+
+const grain = new Grain($('grain-layer'))
 
 function renderStats(stats: ReelStats): void {
   hudStats.textContent = `${stats.fps.toFixed(0)} fps · ${stats.frameMs.toFixed(1)} ms · ${(
@@ -114,6 +122,12 @@ function syncOutputs(): void {
   outWhipRatio.textContent = `${Math.round(shot.whip_ratio)}×`
   outDrift.textContent = `${shot.drift_deg.toFixed(1)}°`
   outQuality.textContent = `${Math.round(Number(quality.value) * 100)}%`
+}
+
+function syncGrain(): void {
+  const { intensity, size } = grain.current
+  outGrain.textContent = `${Math.round(intensity * 100)}%`
+  outGrainSize.textContent = `${size.toFixed(1)} px`
 }
 
 /** Show a shot in the panel and apply it verbatim (no slider quantisation). */
@@ -162,6 +176,16 @@ quality.addEventListener('input', () => {
   syncOutputs()
 })
 
+grainIntensity.addEventListener('input', () => {
+  grain.set({ intensity: Number(grainIntensity.value) })
+  syncGrain()
+})
+
+grainSize.addEventListener('input', () => {
+  grain.set({ size: Number(grainSize.value) })
+  syncGrain()
+})
+
 loop.addEventListener('change', () => {
   reel.setLoop(loop.checked)
 })
@@ -170,36 +194,44 @@ hideUi.addEventListener('change', () => {
   document.body.classList.toggle('hide-ui', hideUi.checked)
 })
 
+pointerSway.addEventListener('change', () => {
+  reel.setPointerSway(pointerSway.checked)
+})
+
 panel.querySelectorAll<HTMLButtonElement>('#seg-axis button').forEach((button) => {
   button.addEventListener('click', () => setAxis(button.dataset.axis === 'vertical' ? 'vertical' : 'horizontal'))
 })
 
+/** Presets are whole shots minus the axis: the track keeps whichever orientation is set. */
+const PRESETS: Record<string, ShotSettings> = {
+  slow: {
+    axis: 'horizontal',
+    duration_s: 8,
+    whip_s: 2,
+    whip_deg: 5,
+    whip_ratio: 1,
+    intro_s: 2,
+    drift_deg: 0,
+  },
+  fast: {
+    axis: 'horizontal',
+    duration_s: 3,
+    whip_s: 0.1,
+    whip_deg: 20,
+    whip_ratio: 30,
+    intro_s: 0.1,
+    drift_deg: 0,
+  },
+}
+
+/** The shot the viewer actually started with, so `default` means "startup settings". */
+let bootShot: ShotSettings = { ...DEFAULT_SHOT }
+
 panel.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((button) => {
   button.addEventListener('click', () => {
-    const preset = button.dataset.preset
-    if (preset === 'video') {
-      setControls({ ...DEFAULT_SHOT, axis: reel.settings.axis })
-    } else if (preset === 'slow') {
-      setControls({
-        axis: reel.settings.axis,
-        duration_s: 6,
-        whip_s: 1.2,
-        whip_deg: 14,
-        whip_ratio: 6,
-        intro_s: 1.2,
-        drift_deg: 4,
-      })
-    } else if (preset === 'snap') {
-      setControls({
-        axis: reel.settings.axis,
-        duration_s: 2,
-        whip_s: 0.25,
-        whip_deg: 20,
-        whip_ratio: 26,
-        intro_s: 0.25,
-        drift_deg: 8,
-      })
-    }
+    const name = button.dataset.preset ?? ''
+    const preset = name === 'default' ? bootShot : PRESETS[name]
+    if (preset) setControls({ ...preset, axis: reel.settings.axis })
   })
 })
 
@@ -258,6 +290,9 @@ async function boot(): Promise<void> {
   setControls(DEFAULT_SHOT)
   await reel.loadDefaults()
   setControls(reel.settings)
+  bootShot = { ...reel.settings }
+  pointerSway.checked = reel.pointerSway
+  syncGrain()
   reel.setQuality(1)
   syncOutputs()
 

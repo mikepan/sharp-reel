@@ -6,7 +6,6 @@ Copyright (C) 2025 Apple Inc. All Rights Reserved.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import NamedTuple
 
 import gsplat
@@ -14,7 +13,6 @@ import torch
 from torch import nn
 
 from sharp.utils import color_space as cs_utils
-from sharp.utils import io, vis
 from sharp.utils.gaussians import BackgroundColor, Gaussians3D
 
 
@@ -24,25 +22,6 @@ class RenderingOutputs(NamedTuple):
     color: torch.Tensor
     depth: torch.Tensor
     alpha: torch.Tensor
-
-
-def write_renderings(rendering: RenderingOutputs, output_folder: Path, filename: str):
-    """Write rendered color/depth/alpha to files."""
-    batch_size = len(rendering.color)
-    if batch_size != 1:
-        raise RuntimeError("We only support saving rendering of batch size = 1")
-
-    def _save_image_tensor(tensor: torch.Tensor, suffix: str):
-        np_array = tensor.permute(1, 2, 0).numpy()
-        io.save_image(np_array, (output_folder / filename).with_suffix(suffix))
-
-    color = (rendering.color[0].cpu() * 255.0).to(dtype=torch.uint8)
-    colorized_depth = vis.colorize_depth(rendering.depth[0], val_max=100.0)
-    colorized_alpha = vis.colorize_alpha(rendering.alpha[0])
-
-    _save_image_tensor(color, ".color.png")
-    _save_image_tensor(colorized_depth, ".depth.png")
-    _save_image_tensor(colorized_alpha, ".alpha.png")
 
 
 class GSplatRenderer(nn.Module):

@@ -8,6 +8,9 @@ repos:
   hooks:
   - id: trailing-whitespace
   - id: end-of-file-fixer
+  - id: check-added-large-files
+    args: ['--maxkb=2048']
+  - id: detect-private-key
   # - id: no-commit-to-branch
   #   args: ['--branch', 'main']
 - repo: https://github.com/charliermarsh/ruff-pre-commit
@@ -21,3 +24,9 @@ repos:
   hooks:
   - id: mypy
     additional_dependencies: [ types-PyYAML ]
+- repo: local
+  hooks:
+  - id: no-private-data
+    name: block private data, weights and renders
+    entry: python scripts/check_no_private_data.py
+    language: python

@@ -6,28 +6,22 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
   "click",
+  "fastapi>=0.115",
   "gsplat",
-  "imageio[ffmpeg]",
-  "matplotlib",
   "pillow-heif",
   "plyfile",
   "scipy",
   "timm",
   "torch",
   "torchvision",
+  "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
-# Live browser reel backend: `uv run --extra web python -m webapp.server`
-web = [
-  "fastapi>=0.115",
-  "uvicorn>=0.30",
-]
 dev = ["pytest>=8"]
 
 [project.scripts]
 sharp = "sharp.cli:main_cli"
-all = "sharp.cli.all:main"
 
 [project.urls]
 Homepage = "https://github.com/apple/ml-sharp"
@@ -69,8 +63,9 @@ filterwarnings = [
     "ignore::DeprecationWarning"
 ]
 
-[tool.lint.per-file-ignores]
+[tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "D100", "D104"]
+"tests/*" = ["D103"]
 
 [tool.ruff]
 line-length = 100

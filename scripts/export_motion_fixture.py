@@ -57,7 +57,7 @@ def build_case(
     intro_s: float,
     drift_deg: float,
 ) -> dict:
-    """Reproduce exactly what scripts/render_ply.py computes for a shot."""
+    """Reproduce exactly what the web player computes for a shot."""
     n_steps = max(4, round(duration * FPS_REF))
     whip_frames = max(1, round(whip_s * FPS_REF))
     intro_frames = max(0, round(intro_s * FPS_REF))

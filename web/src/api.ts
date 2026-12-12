@@ -51,7 +51,6 @@ export interface ShotDefaults {
   whip_angle: number
   whip_ratio: number
   min_focus_depth: number
-  xfade_frames: number
 }
 
 export interface Defaults {
