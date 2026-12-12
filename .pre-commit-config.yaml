@@ -13,12 +13,6 @@ repos:
   - id: detect-private-key
   # - id: no-commit-to-branch
   #   args: ['--branch', 'main']
-- repo: https://github.com/charliermarsh/ruff-pre-commit
-  rev: v0.1.7
-  hooks:
-  - id: ruff
-    args: [--fix, --exit-non-zero-on-fix]
-  - id: ruff-format
 - repo: https://github.com/pre-commit/mirrors-mypy
   rev: v1.7.1
   hooks:

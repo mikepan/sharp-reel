@@ -7,9 +7,7 @@
 > The SHARP model, the original inference code and the paper are Apple's work and remain
 > under [LICENSE](LICENSE) and [LICENSE_MODEL](LICENSE_MODEL) (the model is released for
 > non-commercial research use). This fork adds a realtime browser viewer, a faster inference
-> stack, and Windows/CUDA setup notes.Those additions are distributed under the same Apple license.
-
-
+> stack, and Windows/CUDA setup notes. Those additions are distributed under the same Apple license.
 
 ## Features
 
@@ -18,7 +16,7 @@
 | **Live web reel** | `webapp/` (FastAPI) + `web/` (Vite/TypeScript/gsplat.js) stream cached `.splat` payloads and play the camera move in the browser in real time — no server rasterisation or video encoding. See [Live web reel](#live-web-reel). |
 | **Reference renderer** | `scripts/render_reference.py` renders a single CUDA still at a chosen axis/`u`, so browser output can be compared against the offline rasteriser. |
 | **Windows support** | CUDA 13.2 `torch` wheels via `pyproject.toml`, an idempotent `gsplat` patch/build script, and `run-web.bat` to start the reel. |
-| **Faster** | Chunked GPU float32 SVD, vectorised quaternion conversion and structured-array `.ply` writing (about 7.7× faster end to end). Can process a 12MP photo into Gsplats in less than 1s on a 4090.    |
+| **Faster** | Chunked GPU float32 SVD, vectorised quaternion conversion and structured-array `.ply` writing (about 7.7× faster end to end). Can process a 12MP photo into Gsplats in less than 1s on a 4090. |
 
 ## Getting started
 
@@ -36,8 +34,6 @@ CPU-only — installing `torch` normally silently gives you `2.15.0+cpu`. Check 
 uv run python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 # 2.15.0+cu132 True
 ```
-
-
 
 ## Windows + CUDA setup
 
@@ -206,7 +202,7 @@ PowerShell, pointing `-Program` at the interpreter that runs the server:
 
 ```powershell
 $python = uv run python -c "import sys; print(sys.executable)"
-New-NetFirewallRule -DisplayName "ml-sharp reel" -Direction Inbound -Action Allow `
+New-NetFirewallRule -DisplayName "sharp-reel" -Direction Inbound -Action Allow `
   -Program $python -Protocol TCP -LocalPort 8080 -Profile Private
 ```
 
@@ -345,7 +341,7 @@ override `--duration`, `--drift-deg`, `--whip-s`, `--whip-deg`, `--whip-ratio`, 
 and `--background` as needed. Output defaults to
 `out/reference/<scene>_<axis>_u<tag>.png`. Requires CUDA.
 
-## ## Acknowledgements
+## Acknowledgements
 
 This repository builds on [Apple's ml-sharp](https://github.com/apple-aiml-research/ml-sharp)
 release; the model architecture, original inference code and evaluation are Apple's. The
