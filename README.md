@@ -1,5 +1,7 @@
 # Realtime Mono to 3D Photoreel using Gaussian Splats
 
+**sharp-reel** — a web-first fork with a realtime splat viewer, a debug reference renderer, and Windows/CUDA tooling.
+
 > **About this fork.** This repository is a fork of Apple's
 > [apple-aiml-research/ml-sharp](https://github.com/apple-aiml-research/ml-sharp).
 > The SHARP model, the original inference code and the paper are Apple's work and remain
