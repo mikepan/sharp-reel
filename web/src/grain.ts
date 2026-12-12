@@ -65,13 +65,13 @@ export class Grain {
   private readonly tiles: string[]
   private settings: GrainSettings = { intensity: 0.05, size: 1 }
   private nextAt = 0
-  private tile = 0
 
   constructor(el: HTMLElement) {
     this.el = el
     this.tiles = Array.from({ length: TILES }, () => noiseTile()).filter(Boolean)
     if (this.tiles.length > 0) {
       this.el.style.backgroundImage = `url(${this.tiles[0]})`
+      this.el.style.willChange = 'transform'
       this.paint()
       requestAnimationFrame(this.animate)
     }
@@ -108,8 +108,8 @@ export class Grain {
     if (this.settings.intensity <= 0 || this.tiles.length === 0) return
 
     const span = CELLS * this.settings.size
-    this.tile = (this.tile + 1) % this.tiles.length
-    this.el.style.backgroundImage = `url(${this.tiles[this.tile]})`
-    this.el.style.backgroundPosition = `${-Math.random() * span}px ${-Math.random() * span}px`
+    const ox = -Math.random() * span
+    const oy = -Math.random() * span
+    this.el.style.transform = `translate3d(${ox}px, ${oy}px, 0)`
   }
 }

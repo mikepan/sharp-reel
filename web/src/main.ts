@@ -43,6 +43,7 @@ const grainSize = $<HTMLInputElement>('grain-size')
 const loop = $<HTMLInputElement>('loop')
 const hideUi = $<HTMLInputElement>('hide-ui')
 const pointerSway = $<HTMLInputElement>('pointer-sway')
+const adaptive = $<HTMLInputElement>('adaptive')
 
 const outDuration = $<HTMLOutputElement>('out-duration')
 const outWhip = $<HTMLOutputElement>('out-whip')
@@ -50,6 +51,7 @@ const outWhipAngle = $<HTMLOutputElement>('out-whip-angle')
 const outWhipRatio = $<HTMLOutputElement>('out-whip-ratio')
 const outDrift = $<HTMLOutputElement>('out-drift')
 const outQuality = $<HTMLOutputElement>('out-quality')
+const outEffective = $<HTMLOutputElement>('out-effective')
 const outGrain = $<HTMLOutputElement>('out-grain')
 const outGrainSize = $<HTMLOutputElement>('out-grain-size')
 
@@ -79,9 +81,14 @@ document.title = 'SHARP · live reel'
 const grain = new Grain($('grain-layer'))
 
 function renderStats(stats: ReelStats): void {
-  hudStats.textContent = `${stats.fps.toFixed(0)} fps · ${stats.frameMs.toFixed(1)} ms · ${(
-    stats.splats / 1e6
-  ).toFixed(2)} M splats`
+  hudStats.textContent = `${stats.fps.toFixed(0)} fps · p95 ${stats.frameP95.toFixed(
+    1,
+  )} ms · ${(stats.splats / 1e6).toFixed(2)} M splats · ${Math.round(stats.scale * 100)}%`
+  if (stats.adaptive) {
+    quality.value = String(stats.scale)
+    outQuality.textContent = `${Math.round(stats.scale * 100)}%`
+    outEffective.textContent = `auto · ${stats.targetFps} fps target`
+  }
   hudDot.classList.toggle('paused', stats.paused)
 }
 
@@ -121,7 +128,8 @@ function syncOutputs(): void {
   outWhipAngle.textContent = `${Math.round(shot.whip_deg)}°`
   outWhipRatio.textContent = `${Math.round(shot.whip_ratio)}×`
   outDrift.textContent = `${shot.drift_deg.toFixed(1)}°`
-  outQuality.textContent = `${Math.round(Number(quality.value) * 100)}%`
+  outQuality.textContent = `${Math.round(reel.renderScale * 100)}%`
+  outEffective.textContent = reel.adaptive ? `auto · ${reel.targetFps} fps target` : 'manual'
 }
 
 function syncGrain(): void {
@@ -173,6 +181,14 @@ for (const [input, field] of sliders) {
 
 quality.addEventListener('input', () => {
   reel.setQuality(Number(quality.value))
+  syncOutputs()
+})
+
+adaptive.addEventListener('change', () => {
+  const on = adaptive.checked
+  reel.setAdaptive(on)
+  quality.disabled = on
+  quality.value = String(reel.renderScale)
   syncOutputs()
 })
 
@@ -292,6 +308,8 @@ async function boot(): Promise<void> {
   setControls(reel.settings)
   bootShot = { ...reel.settings }
   pointerSway.checked = reel.pointerSway
+  adaptive.checked = reel.adaptive
+  quality.disabled = reel.adaptive
   syncGrain()
   reel.setQuality(1)
   syncOutputs()

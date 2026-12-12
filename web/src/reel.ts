@@ -15,6 +15,8 @@
  * after a grace period, falls back to a black dip so it can never stall visibly.
  */
 
+import { AdaptiveScale } from './adaptive-scale'
+import { halfRefreshTarget } from './refresh-rate'
 import { api, fetchSplat, type SceneInfo, type SceneMeta } from './api'
 import {
   crossfadeSeconds,
@@ -43,6 +45,13 @@ export interface ReelStats {
   splats: number
   phase: Phase
   crossfading: boolean
+  /** 95th-percentile frame time over the last ~120 frames. */
+  frameP95: number
+  /** Drawing-buffer scale actually in use (1 = native). */
+  scale: number
+  adaptive: boolean
+  /** Frame rate the adaptive scaler is chasing: half the display refresh. */
+  targetFps: number
 }
 
 export interface ReelHooks {
@@ -77,6 +86,21 @@ export class Reel {
   private shot: ShotSettings = { ...DEFAULT_SHOT }
   private fadeMs = crossfadeSeconds(DEFAULT_SHOT) * 1000
   private quality = 1
+  private adaptiveEnabled = true
+  /**
+   * Half the measured display refresh. Provisional 60 fps until the first rAF
+   * cadence sample arrives, then 60 on a 120 Hz panel / 30 on a 60 Hz panel.
+   */
+  private halfTargetMs = 1000 / 60
+  private readonly scaler = new AdaptiveScale({
+    min: 0.5,
+    max: 1,
+    targetMs: 1000 / 60,
+  })
+  private renderNext = false
+  private lastRafAt = 0
+  private refreshProbed = false
+  private readonly rafDeltas: number[] = []
   private loop = true
 
   private phase: Phase = 'boot'
@@ -102,6 +126,8 @@ export class Reel {
   private lastFrame = 0
   private fps = 0
   private frameMs = 0
+  private frameP95 = 0
+  private readonly frameDeltas: number[] = []
   private statsAt = 0
   private readonly scrim: HTMLElement | null
   private readonly frame: HTMLElement
@@ -186,6 +212,10 @@ export class Reel {
       splats: this.current.meta?.splats ?? 0,
       phase: this.phase,
       crossfading: this.phase === 'crossfade',
+      frameP95: this.frameP95,
+      scale: this.quality,
+      adaptive: this.adaptiveEnabled,
+      targetFps: this.targetFps,
     }
   }
 
@@ -265,9 +295,40 @@ export class Reel {
     this.loop = loop
   }
 
+  get renderScale(): number {
+    return this.quality
+  }
+
+  get adaptive(): boolean {
+    return this.adaptiveEnabled
+  }
+
+  get targetFps(): number {
+    return Math.round(1000 / this.scaler.targetMs)
+  }
+
+  /** Set the exact drawing-buffer scale. Used by the manual slider (auto off). */
   setQuality(quality: number): void {
-    this.quality = clamp(quality, 0.4, 1.5)
-    for (const stage of this.stages) stage.setQuality(this.quality)
+    this.applyQuality(clamp(quality, 0.5, 1))
+  }
+
+  /** Toggle the automatic scaler. Enabling starts a fresh search from 100%. */
+  setAdaptive(enabled: boolean): boolean {
+    if (enabled === this.adaptiveEnabled) return enabled
+    this.adaptiveEnabled = enabled
+    if (enabled) {
+      this.quality = this.scaler.reset()
+      this.scaler.setTarget(this.halfTargetMs)
+      this.applyQuality(this.quality)
+    }
+    return enabled
+  }
+
+  private applyQuality(quality: number): void {
+    const clamped = clamp(quality, 0.5, 1)
+    if (clamped === this.quality) return
+    this.quality = clamped
+    for (const stage of this.stages) stage.setQuality(clamped)
     this.resize()
   }
 
@@ -589,12 +650,39 @@ export class Reel {
   // ------------------------------------------------------------------ render
   private tick = (now: number): void => {
     requestAnimationFrame(this.tick)
+
+    // Estimate the display interval from the rAF cadence, then render every
+    // other callback. No scheduler: the adaptive target is simply half refresh.
+    const rafDelta = this.lastRafAt ? now - this.lastRafAt : 0
+    this.lastRafAt = now
+    if (!this.refreshProbed && rafDelta > 0 && rafDelta < 100) {
+      this.rafDeltas.push(rafDelta)
+      if (this.rafDeltas.length >= 20) {
+        this.halfTargetMs = halfRefreshTarget(this.rafDeltas)
+        this.scaler.setTarget(this.halfTargetMs)
+        this.refreshProbed = true
+      }
+    }
+
+    // Render every other callback: half the display refresh.
+    this.renderNext = !this.renderNext
+    if (!this.renderNext) return
+
     const delta = this.lastFrame ? now - this.lastFrame : 16.7
     this.lastFrame = now
-    this.frameMs = this.frameMs ? this.frameMs * 0.9 + delta * 0.1 : delta
+    this.frameDeltas.push(delta)
+    if (this.frameDeltas.length > 120) this.frameDeltas.shift()
+    if (this.adaptiveEnabled) {
+      const scale = this.scaler.push(now, delta, this.phase)
+      if (scale !== null) this.applyQuality(scale)
+    }
     this.updateSway(Math.min(0.1, delta / 1000))
     if (now - this.statsAt > 250) {
       this.statsAt = now
+      const sorted = [...this.frameDeltas].sort((a, b) => a - b)
+      const at = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]
+      this.frameMs = sorted.length > 0 ? at(0.5) : delta
+      this.frameP95 = sorted.length > 0 ? at(0.95) : delta
       this.fps = this.frameMs > 0 ? 1000 / this.frameMs : 0
       this.hooks.onStats?.(this.stats)
     }
@@ -646,7 +734,8 @@ export class Reel {
     const crossfading = this.phase === 'crossfade'
 
     // The staged stage must draw at least once for its own sort to land; it stays
-    // invisible (opacity 0) at u=0 until the fade begins, so that costs a frame or two.
+    // invisible (opacity 0) at u=0 until the fade begins. Draw it once and wait for
+    // the ordering instead of re-rendering a whole invisible scene every frame.
     const staged = this.staged
     if (staged && staged.hasContent && staged.hasTrajectory) {
       if (crossfading) {
@@ -654,7 +743,7 @@ export class Reel {
         staged.render(clamp((now - this.crossStart) / duration, 0, 1), this.sway)
         staged.setOpacity(t)
       } else if (!staged.sorted) {
-        staged.render(0, this.sway)
+        staged.requestSort(now, this.sway)
       }
     }
 
@@ -718,6 +807,10 @@ export class Reel {
         : null,
       scrim: this.scrim?.style.opacity ?? 'n/a',
       fadeMs: Math.round(this.fadeMs),
+      scale: this.quality,
+      frameP95: this.frameP95,
+      adaptive: this.adaptiveEnabled,
+      adaptiveTargetMs: Math.round(this.scaler.targetMs * 100) / 100,
       shuffle: this.shuffling,
       pointerSway: this.swayEnabled,
       sway: { x: Number(this.sway.x.toFixed(4)), y: Number(this.sway.y.toFixed(4)) },

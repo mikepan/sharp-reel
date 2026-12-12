@@ -88,8 +88,9 @@
         </div>
 
         <div class="field">
-          <label for="quality">render scale <output id="out-quality">100%</output></label>
+          <label for="quality">resolution scale <output id="out-quality">100%</output></label>
           <input id="quality" type="range" min="0.5" max="1" step="0.05" value="1" />
+          <div class="hint" id="out-effective">auto · 120 fps target</div>
         </div>
 
         <div class="field">
@@ -106,6 +107,7 @@
           <label class="check"><input id="loop" type="checkbox" checked /> loop reel</label>
           <label class="check"><input id="hide-ui" type="checkbox" /> hide UI</label>
           <label class="check"><input id="pointer-sway" type="checkbox" /> pointer parallax</label>
+          <label class="check"><input id="adaptive" type="checkbox" checked /> auto resolution</label>
         </div>
 
         <div class="field">

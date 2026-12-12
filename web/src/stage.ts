@@ -21,10 +21,21 @@ import {
 } from 'gsplat'
 
 import type { SceneMeta } from './api'
+import { installDepthIndexUpload } from './depth-upload'
+import { patchGsplatPrograms } from './gsplat-patches'
 import { containSize } from './layout'
 import { buildTrajectory, type ShotSettings, type Sway, type Trajectory } from './motion'
 import { splatDecoder } from './splat-decode'
 
+/**
+ * The sort worker re-sorts 1.18 M splats in ~21 ms, so posting a view matrix on
+ * every 120 Hz frame only queues work it cannot finish. Cap the posts near 70 Hz;
+ * the ordering is at most one sort behind, which is what the worker already does.
+ */
+const SORT_POST_INTERVAL_MS = 1000 / 70
+
+/** If the first sort request is lost, retry occasionally instead of never. */
+const SORT_REQUEST_RETRY_MS = 250
 /**
  * What the renderer clears to. It is only visible when the camera leaves the splat
  * field's view cone — the whip at the end of a shot, before the crossfade lands — so
@@ -32,6 +43,18 @@ import { splatDecoder } from './splat-decode'
  * than a dark flash. The letterbox around the canvas stays black.
  */
 const BACKDROP = new Color32(64, 64, 64, 255)
+
+/**
+ * Create the WebGL2 context before gsplat does, so it can carry a power hint.
+ *
+ * gsplat calls `getContext("webgl2", { antialias: false })` internally and gives
+ * no way to pass attributes. A later getContext returns this same context, so
+ * the hint only selects the discrete GPU on hybrid Windows laptops; it changes
+ * no rendering behaviour.
+ */
+function preferHighPerformanceGpu(canvas: HTMLCanvasElement): void {
+  canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' })
+}
 
 export class Stage {
   readonly canvas: HTMLCanvasElement
@@ -53,14 +76,24 @@ export class Stage {
   private installGeneration = 0
   private installs = 0
   private sortBaseline: unknown = null
+  private sortWorker: Worker | null = null
+  private sortPostedAt = 0
+  private sortRequestedAt = 0
+  private sortPosted = 0
+  private sortDropped = 0
 
   constructor(canvas: HTMLCanvasElement, shot: ShotSettings) {
     this.canvas = canvas
     this.shot = { ...shot }
+    // Must run before the first render compiles the program.
+    patchGsplatPrograms()
+    preferHighPerformanceGpu(canvas)
     this.renderer = new WebGLRenderer(canvas, [])
+    installDepthIndexUpload(this.renderer.gl)
     this.renderer.backgroundColor = BACKDROP
     this.canvas.style.opacity = '0'
     this.canvas.style.visibility = 'hidden'
+    this.canvas.style.willChange = 'opacity'
   }
 
   get hasContent(): boolean {
@@ -76,10 +109,31 @@ export class Stage {
   /** Force `sorted` back to false so a re-shown stage waits for a fresh ordering. */
   invalidateSort(): void {
     this.sortBaseline = this.renderer.renderProgram?.depthIndex ?? null
+    this.sortRequestedAt = 0
+  }
+
+  /**
+   * Draw the stage once to kick off its depth sort, then wait.
+   *
+   * The staged canvas is invisible (opacity 0) until the crossfade, so redrawing
+   * it every frame while the worker is still sorting is a full extra scene render
+   * for no visible pixels. One draw posts the sort data + view matrix; if that
+   * request is somehow lost, retry a few times a second.
+   */
+  requestSort(now: number, sway?: Sway): void {
+    if (this.sorted) return
+    if (now - this.sortRequestedAt < SORT_REQUEST_RETRY_MS) return
+    this.sortRequestedAt = now
+    this.render(0, sway)
   }
 
   get hasTrajectory(): boolean {
     return this.trajectory !== null
+  }
+
+  /** Diagnostics: view matrices sent to the sort worker vs dropped by the throttle. */
+  get sortPostStats(): { posted: number; dropped: number } {
+    return { posted: this.sortPosted, dropped: this.sortDropped }
   }
 
   /**
@@ -126,6 +180,7 @@ export class Stage {
     this.splat = splat
     // The previous ordering is not valid for the new set; wait for a fresh sort.
     this.sortBaseline = this.renderer.renderProgram?.depthIndex ?? null
+    this.sortRequestedAt = 0
     this.projectionDirty = true
     this.lastInstallMs = performance.now() - started
   }
@@ -145,12 +200,16 @@ export class Stage {
       /* context already gone */
     }
     this.renderer = new WebGLRenderer(this.canvas, [])
+    installDepthIndexUpload(this.renderer.gl)
     this.renderer.backgroundColor = BACKDROP
     this.scene = new Scene()
     this.splat = null
     this.nearFar = [0, 0]
     this.projectionDirty = true
     this.sortBaseline = null
+    this.sortWorker = null
+    this.sortPostedAt = 0
+    this.sortRequestedAt = 0
   }
 
   /** Drop every splat from the scene, tracked or not. */
@@ -169,6 +228,7 @@ export class Stage {
     this.detachAll()
     this.meta = null
     this.trajectory = null
+    this.sortRequestedAt = 0
   }
 
   configure(meta: SceneMeta, shot: ShotSettings): void {
@@ -260,6 +320,39 @@ export class Stage {
     }
   }
 
+  /**
+   * Cap the renderer's per-frame `viewProj` posts to the sort worker.
+   *
+   * gsplat posts the camera matrix on every render; at 120 Hz that asks a worker
+   * that needs ~21 ms per 1.18 M-splat sort for twice the work it can do. The
+   * worker already coalesces via a dirty flag, so dropping alternate posts only
+   * bounds order freshness at the rate the sort can actually keep; the drawn
+   * frame, its splats and its order are unchanged.
+   */
+  private throttleSortWorker(): void {
+    const worker = this.renderer.renderProgram?.worker ?? null
+    if (!worker || worker === this.sortWorker) return
+    this.sortWorker = worker
+    this.sortPostedAt = 0
+
+    type PostMessage = (message: unknown, transfer?: Transferable[]) => void
+    const post = worker.postMessage.bind(worker) as PostMessage
+    const patched: PostMessage = (message, transfer) => {
+      if (message && typeof message === 'object' && 'viewProj' in message) {
+        const now = performance.now()
+        if (now - this.sortPostedAt < SORT_POST_INTERVAL_MS) {
+          this.sortDropped++
+          return
+        }
+        this.sortPostedAt = now
+        this.sortPosted++
+      }
+      if (transfer) post(message, transfer)
+      else post(message)
+    }
+    ;(worker as unknown as { postMessage: PostMessage }).postMessage = patched
+  }
+
   render(u: number, sway?: Sway): void {
     if (!this.trajectory || !this.splat) return
     const pose = this.trajectory.pose(u, sway)
@@ -270,7 +363,26 @@ export class Stage {
       pose.quaternion[2],
       pose.quaternion[3],
     )
+    this.throttleSortWorker()
+    this.syncFocalUniform()
     this.renderer.render(this.scene, this.camera)
+  }
+
+  /**
+   * gsplat 1.2.9 sets the shader's `focal` uniform only when the program
+   * initialises; a later `setSize` updates the projection matrix and viewport but
+   * not `focal`. Resizing the drawing buffer therefore shrank the projection
+   * while splats kept the old pixel size — they grew relative to the image. Sync
+   * it from the live camera before every render so resolution scaling is a real
+   * framebuffer change.
+   */
+  private syncFocalUniform(): void {
+    const program = this.renderer.renderProgram
+    if (!program) return
+    const gl = this.renderer.gl
+    gl.useProgram(program.program)
+    const location = gl.getUniformLocation(program.program, 'focal')
+    if (location) gl.uniform2f(location, this.camera.data.fx, this.camera.data.fy)
   }
 
   setOpacity(value: number): void {
