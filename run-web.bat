@@ -60,7 +60,7 @@ rem -- Pick an interpreter: use the existing .venv when it already has the web
 rem    dependencies, otherwise let uv install them.
 set "PY="
 if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" -c "import fastapi, uvicorn" >nul 2>nul
+  ".venv\Scripts\python.exe" -c "import fastapi, uvicorn, sharp" >nul 2>nul
   if not errorlevel 1 set "PY=.venv\Scripts\python.exe"
 )
 if not defined PY (
