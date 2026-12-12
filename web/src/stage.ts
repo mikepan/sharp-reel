@@ -22,6 +22,8 @@ import {
 
 import type { SceneMeta } from './api'
 import { installDepthIndexUpload } from './depth-upload'
+import type { GrainSettings } from './grain'
+import { GrainPass } from './grain-pass'
 import { patchGsplatPrograms } from './gsplat-patches'
 import { containSize } from './layout'
 import { buildTrajectory, type ShotSettings, type Sway, type Trajectory } from './motion'
@@ -56,6 +58,48 @@ function preferHighPerformanceGpu(canvas: HTMLCanvasElement): void {
   canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' })
 }
 
+interface RenderGate {
+  suppress: boolean
+}
+
+interface GateHolder {
+  current: RenderGate
+}
+
+/**
+ * Let a stage ask for the GL calls that produce pixels to be skipped.
+ *
+ * Preparing the next scene needs the sort worker to receive its splat data and a
+ * view matrix, but the staged canvas is still invisible. gsplat only posts that data
+ * from `render()`, so priming it used to clear and draw 1.18 M gaussians into a canvas
+ * nobody could see. Suppressing the clear and the instanced draw leaves the upload and
+ * the sort request untouched; the next visible render clears and draws as usual.
+ */
+function installRenderGate(gl: WebGL2RenderingContext, gate: RenderGate): void {
+  const tagged = gl as WebGL2RenderingContext & { __sharpRenderGate?: GateHolder }
+  const existing = tagged.__sharpRenderGate
+  if (existing) {
+    // A recycled renderer or a hot reload can reuse the same context.
+    existing.current = gate
+    return
+  }
+  const holder: GateHolder = { current: gate }
+  tagged.__sharpRenderGate = holder
+
+  const clear = gl.clear.bind(gl)
+  const draw = gl.drawArraysInstanced.bind(gl)
+  const target = gl as unknown as {
+    clear: (mask: GLbitfield) => void
+    drawArraysInstanced: (mode: GLenum, first: GLint, count: GLsizei, instances: GLsizei) => void
+  }
+  target.clear = (mask) => {
+    if (!holder.current.suppress) clear(mask)
+  }
+  target.drawArraysInstanced = (mode, first, count, instances) => {
+    if (!holder.current.suppress) draw(mode, first, count, instances)
+  }
+}
+
 export class Stage {
   readonly canvas: HTMLCanvasElement
   meta: SceneMeta | null = null
@@ -81,6 +125,13 @@ export class Stage {
   private sortRequestedAt = 0
   private sortPosted = 0
   private sortDropped = 0
+  private readonly gate: RenderGate = { suppress: false }
+  private focalProgram: WebGLProgram | null = null
+  private focalLocation: WebGLUniformLocation | null = null
+  private focalDirty = true
+  private grain: GrainSettings = { intensity: 0.05, size: 1 }
+  private grainPass: GrainPass | null = null
+  private grainGl: WebGL2RenderingContext | null = null
 
   constructor(canvas: HTMLCanvasElement, shot: ShotSettings) {
     this.canvas = canvas
@@ -90,7 +141,9 @@ export class Stage {
     preferHighPerformanceGpu(canvas)
     this.renderer = new WebGLRenderer(canvas, [])
     installDepthIndexUpload(this.renderer.gl)
+    installRenderGate(this.renderer.gl, this.gate)
     this.renderer.backgroundColor = BACKDROP
+    this.attachRenderer()
     this.canvas.style.opacity = '0'
     this.canvas.style.visibility = 'hidden'
     this.canvas.style.willChange = 'opacity'
@@ -113,18 +166,27 @@ export class Stage {
   }
 
   /**
-   * Draw the stage once to kick off its depth sort, then wait.
+   * Publish the stage's sort data and view matrix, then wait for the ordering.
    *
-   * The staged canvas is invisible (opacity 0) until the crossfade, so redrawing
-   * it every frame while the worker is still sorting is a full extra scene render
-   * for no visible pixels. One draw posts the sort data + view matrix; if that
-   * request is somehow lost, retry a few times a second.
+   * The staged canvas is invisible (opacity 0) until the crossfade, so a normal
+   * render would clear and draw a whole 1.18 M-gaussian scene for no visible
+   * pixels. The render gate skips those two GL calls while still letting gsplat
+   * upload the splat data and post the view matrix; if the request is somehow
+   * lost, retry a few times a second without painting anything.
    */
   requestSort(now: number, sway?: Sway): void {
     if (this.sorted) return
     if (now - this.sortRequestedAt < SORT_REQUEST_RETRY_MS) return
     this.sortRequestedAt = now
-    this.render(0, sway)
+    // The staged canvas is invisible, so only the data upload and the view matrix
+    // post matter here. Skip the clear and the 1.18 M-instance draw they would
+    // otherwise paint into it.
+    this.gate.suppress = true
+    try {
+      this.render(0, sway)
+    } finally {
+      this.gate.suppress = false
+    }
   }
 
   get hasTrajectory(): boolean {
@@ -201,7 +263,13 @@ export class Stage {
     }
     this.renderer = new WebGLRenderer(this.canvas, [])
     installDepthIndexUpload(this.renderer.gl)
+    installRenderGate(this.renderer.gl, this.gate)
     this.renderer.backgroundColor = BACKDROP
+    this.attachRenderer()
+    this.gate.suppress = false
+    this.focalProgram = null
+    this.focalLocation = null
+    this.focalDirty = true
     this.scene = new Scene()
     this.splat = null
     this.nearFar = [0, 0]
@@ -256,6 +324,47 @@ export class Stage {
     this.resize(this.cssWidth, this.cssHeight, this.dpr)
   }
 
+  setGrain(settings: GrainSettings): void {
+    this.grain = { ...settings }
+  }
+
+  /**
+   * Draw through the grain pass when it is enabled.
+   *
+   * The scene goes into an offscreen texture, then `GrainPass.compose` blends the
+   * noise into the default framebuffer. Sort priming skips the whole path: its
+   * clear and draw are suppressed anyway, and the extra full-screen pass would be
+   * pure waste.
+   */
+  private attachRenderer(): void {
+    const renderer = this.renderer
+    const original = renderer.render.bind(renderer)
+    const gl = renderer.gl
+    if (this.grainGl !== gl) {
+      this.grainPass?.dispose()
+      this.grainPass = new GrainPass(gl)
+      this.grainGl = gl
+    }
+    renderer.render = (scene: Scene, camera: Camera): void => {
+      const pass = this.grainPass
+      if (this.gate.suppress || this.grain.intensity <= 0 || !pass) {
+        original(scene, camera)
+        return
+      }
+      if (!pass.resize(this.canvas.width, this.canvas.height) || !pass.bindScene()) {
+        original(scene, camera)
+        return
+      }
+      original(scene, camera)
+      pass.compose(
+        this.grain,
+        this.canvas.clientWidth,
+        this.canvas.clientHeight,
+        performance.now(),
+      )
+    }
+  }
+
   private rebuild(): void {
     if (!this.meta) return
     this.trajectory = buildTrajectory(
@@ -294,8 +403,11 @@ export class Stage {
     const pixelHeight = Math.max(2, Math.round(cssHeight * dpr * this.quality))
 
     // Intrinsics first: setSize re-uploads the projection built from fx/fy.
-    this.camera.data.fx = this.meta.f_px * (pixelHeight / this.meta.height)
-    this.camera.data.fy = this.meta.f_px * (pixelHeight / this.meta.height)
+    const fx = this.meta.f_px * (pixelHeight / this.meta.height)
+    const fy = fx
+    const focalChanged = fx !== this.camera.data.fx || fy !== this.camera.data.fy
+    this.camera.data.fx = fx
+    this.camera.data.fy = fy
 
     // gsplat.js defaults to a 100 m far plane and its vertex shader culls anything
     // past it (`pos2d.z > pos2d.w`), which blacks out distant sky and terrain. Size
@@ -310,6 +422,7 @@ export class Stage {
       this.projectionDirty = true
     }
 
+    let resized = false
     if (
       this.projectionDirty ||
       this.canvas.width !== pixelWidth ||
@@ -317,6 +430,11 @@ export class Stage {
     ) {
       this.renderer.setSize(pixelWidth, pixelHeight)
       this.projectionDirty = false
+      resized = true
+    }
+    if (resized || focalChanged) {
+      this.focalDirty = true
+      this.syncFocal()
     }
   }
 
@@ -364,7 +482,6 @@ export class Stage {
       pose.quaternion[3],
     )
     this.throttleSortWorker()
-    this.syncFocalUniform()
     this.renderer.render(this.scene, this.camera)
   }
 
@@ -372,17 +489,24 @@ export class Stage {
    * gsplat 1.2.9 sets the shader's `focal` uniform only when the program
    * initialises; a later `setSize` updates the projection matrix and viewport but
    * not `focal`. Resizing the drawing buffer therefore shrank the projection
-   * while splats kept the old pixel size — they grew relative to the image. Sync
-   * it from the live camera before every render so resolution scaling is a real
-   * framebuffer change.
+   * while splats kept the old pixel size — they grew relative to the image.
+   *
+   * `fx`/`fy` only change with the drawing-buffer height, so upload the uniform
+   * when the program or the size changes instead of looking it up and re-sending
+   * it on every frame.
    */
-  private syncFocalUniform(): void {
+  private syncFocal(): void {
     const program = this.renderer.renderProgram
     if (!program) return
+    if (!this.focalDirty && this.focalProgram === program.program) return
     const gl = this.renderer.gl
     gl.useProgram(program.program)
-    const location = gl.getUniformLocation(program.program, 'focal')
-    if (location) gl.uniform2f(location, this.camera.data.fx, this.camera.data.fy)
+    this.focalLocation = gl.getUniformLocation(program.program, 'focal')
+    this.focalProgram = program.program
+    if (this.focalLocation) {
+      gl.uniform2f(this.focalLocation, this.camera.data.fx, this.camera.data.fy)
+    }
+    this.focalDirty = false
   }
 
   setOpacity(value: number): void {

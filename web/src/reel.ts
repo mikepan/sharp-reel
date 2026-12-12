@@ -16,6 +16,7 @@
  */
 
 import { AdaptiveScale } from './adaptive-scale'
+import type { GrainSettings } from './grain'
 import { halfRefreshTarget } from './refresh-rate'
 import { api, fetchSplat, type SceneInfo, type SceneMeta } from './api'
 import {
@@ -86,6 +87,7 @@ export class Reel {
   private shot: ShotSettings = { ...DEFAULT_SHOT }
   private fadeMs = crossfadeSeconds(DEFAULT_SHOT) * 1000
   private quality = 1
+  private grain: GrainSettings = { intensity: 0.05, size: 1 }
   private adaptiveEnabled = true
   /**
    * Half the measured display refresh. Provisional 60 fps until the first rAF
@@ -104,6 +106,8 @@ export class Reel {
   private loop = true
 
   private phase: Phase = 'boot'
+  /** Set when something other than the shot clock changes the picture. */
+  private needsDraw = true
   private shotStart = 0
   private crossStart = 0
   private pausedAt = 0
@@ -284,6 +288,7 @@ export class Reel {
     this.shot = next
     this.fadeMs = crossfadeSeconds(next) * 1000
     for (const stage of this.stages) stage.setShot(next)
+    this.needsDraw = true
   }
 
   /** Override the derived crossfade length (used by the e2e probes). */
@@ -312,6 +317,13 @@ export class Reel {
     this.applyQuality(clamp(quality, 0.5, 1))
   }
 
+  /** Apply film-grain settings to every stage; repaint a paused frame once. */
+  setGrain(settings: GrainSettings): void {
+    this.grain = { ...settings }
+    for (const stage of this.stages) stage.setGrain(this.grain)
+    this.needsDraw = true
+  }
+
   /** Toggle the automatic scaler. Enabling starts a fresh search from 100%. */
   setAdaptive(enabled: boolean): boolean {
     if (enabled === this.adaptiveEnabled) return enabled
@@ -333,6 +345,7 @@ export class Reel {
   }
 
   togglePause(): void {
+    this.needsDraw = true
     if (this.phase === 'playing') {
       this.pausedAt = performance.now() - this.shotStart
       this.phase = 'paused'
@@ -349,6 +362,7 @@ export class Reel {
     if (this.phase === 'crossfade') this.commitCrossfade()
     this.pausedAt = clamp(u, 0, 1) * this.shot.duration_s * 1000
     this.phase = 'paused'
+    this.needsDraw = true
     this.setScrim(0)
     this.hooks.onNoticeHide?.()
   }
@@ -387,6 +401,7 @@ export class Reel {
       this.swayTarget.x = 0
       this.swayTarget.y = 0
     }
+    this.needsDraw = true
     return this.swayEnabled
   }
 
@@ -668,13 +683,30 @@ export class Reel {
     this.renderNext = !this.renderNext
     if (!this.renderNext) return
 
-    const delta = this.lastFrame ? now - this.lastFrame : 16.7
+    // A paused or idle reel is a still image: redrawing it every frame only
+    // re-clears the canvas, re-posts the same view matrix and re-draws 1.18 M
+    // gaussians the compositor already has. Draw when the shot is moving, when
+    // pointer sway has not settled, or when something explicitly invalidated
+    // the picture (seek, resize, quality change).
+    const animating =
+      this.phase === 'playing' || this.phase === 'fadein' || this.phase === 'crossfade'
+    const swaying =
+      this.swayEnabled &&
+      (Math.abs(this.sway.x) > 1e-4 ||
+        Math.abs(this.sway.y) > 1e-4 ||
+        Math.abs(this.swayTarget.x) > 1e-4 ||
+        Math.abs(this.swayTarget.y) > 1e-4)
+    const drawFrame = animating || this.needsDraw || swaying
+
+    const delta = drawFrame && this.lastFrame ? now - this.lastFrame : 16.7
     this.lastFrame = now
-    this.frameDeltas.push(delta)
-    if (this.frameDeltas.length > 120) this.frameDeltas.shift()
-    if (this.adaptiveEnabled) {
-      const scale = this.scaler.push(now, delta, this.phase)
-      if (scale !== null) this.applyQuality(scale)
+    if (drawFrame) {
+      this.frameDeltas.push(delta)
+      if (this.frameDeltas.length > 120) this.frameDeltas.shift()
+      if (this.adaptiveEnabled) {
+        const scale = this.scaler.push(now, delta, this.phase)
+        if (scale !== null) this.applyQuality(scale)
+      }
     }
     this.updateSway(Math.min(0.1, delta / 1000))
     if (now - this.statsAt > 250) {
@@ -687,8 +719,10 @@ export class Reel {
       this.hooks.onStats?.(this.stats)
     }
 
+    if (!drawFrame) return
     this.advance(now)
     this.draw(now)
+    this.needsDraw = false
   }
 
   private advance(now: number): void {
@@ -733,21 +767,29 @@ export class Reel {
     const fade = Math.max(1, Math.min(this.fadeMs, duration))
     const crossfading = this.phase === 'crossfade'
 
-    // The staged stage must draw at least once for its own sort to land; it stays
-    // invisible (opacity 0) at u=0 until the fade begins. Draw it once and wait for
-    // the ordering instead of re-rendering a whole invisible scene every frame.
+    // The staged stage must publish its splat data and a view matrix before its
+    // sort can land; it stays invisible (opacity 0) at u=0 until the fade begins.
+    // That publish skips the clear/draw, so waiting for the ordering costs no
+    // visible-scene render.
     const staged = this.staged
+    let blend = 0
     if (staged && staged.hasContent && staged.hasTrajectory) {
       if (crossfading) {
-        const t = clamp((now - this.crossStart) / fade, 0, 1)
-        staged.render(clamp((now - this.crossStart) / duration, 0, 1), this.sway)
-        staged.setOpacity(t)
+        blend = clamp((now - this.crossStart) / fade, 0, 1)
+        // At blend 0 the incoming canvas is fully transparent, so its first frame
+        // would be a full scene render that cannot contribute a pixel. At blend 1
+        // the outgoing canvas is fully covered. Skip those two edge frames; every
+        // frame in between still draws both scenes.
+        if (blend > 0) {
+          staged.render(clamp((now - this.crossStart) / duration, 0, 1), this.sway)
+        }
+        staged.setOpacity(blend)
       } else if (!staged.sorted) {
         staged.requestSort(now, this.sway)
       }
     }
 
-    if (this.current.hasContent) {
+    if (this.current.hasContent && (!crossfading || blend < 1)) {
       this.current.render(this.currentU(now), this.sway)
     }
 
@@ -776,6 +818,8 @@ export class Reel {
     const stageHeight = this.frame.parentElement?.clientHeight || window.innerHeight
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     for (const stage of this.stages) stage.fit(stageWidth, stageHeight, dpr)
+    // Resizing a canvas throws away its contents, even while paused.
+    this.needsDraw = true
   }
 
   /** Snapshot of everything that determines the current image (used by tests). */

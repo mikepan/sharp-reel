@@ -55,6 +55,8 @@ const outEffective = $<HTMLOutputElement>('out-effective')
 const outGrain = $<HTMLOutputElement>('out-grain')
 const outGrainSize = $<HTMLOutputElement>('out-grain-size')
 
+const grain = new Grain()
+
 const reel = new Reel(frame, [canvasA, canvasB, canvasC], {
   onScenes: (scenes, queued) => updateSceneSummary(scenes, queued),
   onShot: (meta, index, total) => {
@@ -77,8 +79,6 @@ const reel = new Reel(frame, [canvasA, canvasB, canvasC], {
 
 document.title = 'SHARP · live reel'
 ;(window as unknown as { __reel: Reel }).__reel = reel
-
-const grain = new Grain($('grain-layer'))
 
 function renderStats(stats: ReelStats): void {
   hudStats.textContent = `${stats.fps.toFixed(0)} fps · p95 ${stats.frameP95.toFixed(
@@ -136,6 +136,7 @@ function syncGrain(): void {
   const { intensity, size } = grain.current
   outGrain.textContent = `${Math.round(intensity * 100)}%`
   outGrainSize.textContent = `${size.toFixed(1)} px`
+  reel.setGrain(grain.current)
 }
 
 /** Show a shot in the panel and apply it verbatim (no slider quantisation). */

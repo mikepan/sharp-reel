@@ -64,19 +64,6 @@ body {
   z-index: 2;
 }
 
-/* ---------------------------------------------------------------- grain */
-/* Film grain covers the picture but stays under every piece of chrome, so the
-   letterbox stays black (overlay leaves black alone) and text stays crisp. */
-#grain-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  pointer-events: none;
-  opacity: 0;
-  mix-blend-mode: overlay;
-  background-repeat: repeat;
-}
-
 input[type="range"]:disabled {
   opacity: 0.55;
   cursor: default;
