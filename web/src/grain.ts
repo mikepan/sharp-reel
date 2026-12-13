@@ -63,7 +63,7 @@ function noiseTile(): string {
 export class Grain {
   private readonly el: HTMLElement
   private readonly tiles: string[]
-  private settings: GrainSettings = { intensity: 0.05, size: 1 }
+  private settings: GrainSettings = { intensity: 0.1, size: 1 }
   private nextAt = 0
 
   constructor(el: HTMLElement) {
