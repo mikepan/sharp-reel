@@ -42,8 +42,8 @@ url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu132" }]
-torchvision = [{ index = "pytorch-cu132" }]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform != 'darwin'" }]
+torchvision = [{ index = "pytorch-cu132", marker = "sys_platform != 'darwin'" }]
 
 [tool.pyright]
 include = ["src"]
@@ -63,23 +63,25 @@ filterwarnings = [
     "ignore::DeprecationWarning"
 ]
 
-[tool.ruff.lint.per-file-ignores]
-"__init__.py" = ["F401", "D100", "D104"]
-"tests/*" = ["D103"]
-
 [tool.ruff]
 line-length = 100
-lint.select = ["E", "F", "D", "I"]
-lint.ignore = ["D100", "D105",
-  # Imperative mood of docstring.
-  "D401",
-]
 extend-exclude = [
     "*external*",
     "third_party",
 ]
 src = ["sharp"]
 target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "D", "I"]
+ignore = ["D100", "D105",
+  # Imperative mood of docstring.
+  "D401",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401", "D100", "D104"]
+"tests/*" = ["D103"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
