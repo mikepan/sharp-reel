@@ -281,11 +281,13 @@ two-stage sequencer). Things that had to be handled:
   per scene while gsplat.js repacks the splats into its GPU texture (~36 MB upload).
 * **Stacking.** The incoming canvas is raised above the outgoing one, so the fade-in reveals
   it instead of hiding it behind. Roles swap on commit.
-* **Differing aspect ratios.** The stage no longer has one frame sized to the current image.
-  It fills the viewport and every stage letterboxes its own scene from its own
-  `width`/`height` metadata. A portrait shot can therefore crossfade over a landscape one
-  (or a 3:2 over a 16:9) without either render being stretched, and the incoming scene keeps
-  its correct shape as soon as it is promoted.
+* **Differing aspect ratios.** The viewer is the window: every stage's canvas fills
+  it, and each scene is scaled to *cover* that surface from its own `width`/`height`
+  metadata. The scene keeps its shape (both axes share one scale) and the overflow is
+  cropped by the camera's focal length, so a portrait shot can crossfade over a
+  landscape one (or a 3:2 over a 16:9) without stretching or letterboxing. Because the
+  canvas is exactly the window and the crop happens in the projection, the drawing
+  buffer never holds pixels the window cannot show.
 
 ### Verification
 
