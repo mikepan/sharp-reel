@@ -58,17 +58,20 @@ def orbit_eyes(
 
     rest = max(2, n - intro_frames)
     profile = speed_profile(rest, whip_frames, ratio)
-    sweep = np.cumsum(profile)
-    sweep = sweep / sweep[-1] * total
+    steps = np.cumsum(profile)
+    # Angular scale that turns a speed in drift units into an angle for this sweep.
+    angular_scale = total / float(steps[-1])
+    sweep = steps * angular_scale
 
     if intro_frames > 0:
-        # same angular budget as the whip, but reversed and decelerating
-        tail_speeds = profile[-intro_frames:][::-1]
-        intro_span = float(sweep[-1] - sweep[max(0, rest - 1 - intro_frames)])
-        intro = np.cumsum(tail_speeds)
-        intro = intro / intro[-1] * intro_span - intro_span      # ends at 0
-        sweep = np.concatenate([intro, sweep])
-
+        # Mirror of the whip *ramp*: enter at the whip speed and decelerate into the
+        # drift. Reversing the profile's tail instead would mirror its constant-speed
+        # hold, which stops dead at the drift (a `ratio`x jump in angular speed).
+        w = np.linspace(0.0, 1.0, intro_frames) if intro_frames > 1 else np.ones(1)
+        ease = w * w * (3.0 - 2.0 * w)
+        lead_in = 1.0 + (ratio - 1.0) * (1.0 - ease)
+        intro = np.cumsum(lead_in) * angular_scale
+        sweep = np.concatenate([intro - intro[-1], sweep])  # ends at 0
 
     theta = half_drift - sweep if vertical else -half_drift + sweep
 

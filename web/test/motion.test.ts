@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import fixture from './fixtures/motion.json'
 import {
   buildTrajectory,
+  FPS_REF,
   intrinsicsForCanvas,
   projectPoint,
   type Axis,
@@ -203,6 +204,46 @@ describe('travel budget', () => {
     expect(trajectory.total_deg).toBeLessThan(3)
     expect(trajectory.total_deg).toBeGreaterThan(1)
     expect(trajectory.amplitude_m).toBeLessThan(13.9 * 0.4 + 0.01)
+  })
+})
+
+describe('lead-in', () => {
+  /** Per-frame angular steps of the whole clip, in degrees. */
+  const stepsFor = (shot: ShotSettings): number[] => {
+    const trajectory = buildTrajectory(scene, shot)
+    const steps: number[] = []
+    for (let i = 1; i < trajectory.frames; i++) {
+      const previous = trajectory.pose((i - 1) / (trajectory.frames - 1)).theta_deg
+      const current = trajectory.pose(i / (trajectory.frames - 1)).theta_deg
+      steps.push(Math.abs(current - previous))
+    }
+    return steps
+  }
+
+  it('decelerates into the drift instead of stopping dead', () => {
+    const introFrames = Math.round(DEFAULT.intro_s * FPS_REF)
+    expect(introFrames).toBeGreaterThan(1)
+    const steps = stepsFor(DEFAULT)
+
+    // The lead-in is the whip ramp reversed: it starts at the whip speed...
+    expect(steps[0] / steps[introFrames]).toBeGreaterThan(10)
+    // ...slows down every frame...
+    for (let i = 1; i < introFrames; i++) {
+      expect(steps[i]).toBeLessThanOrEqual(steps[i - 1] + 1e-9)
+    }
+    // ...and meets the drift at the drift's own speed: no velocity step at the cut.
+    const junction = steps[introFrames] / steps[introFrames - 1]
+    expect(junction).toBeGreaterThan(0.9)
+    expect(junction).toBeLessThan(1.1)
+  })
+
+  it('keeps the whip side accelerating smoothly', () => {
+    const steps = stepsFor(DEFAULT)
+    // Acceleration is continuous; no single frame multiplies the speed by more than
+    // the smoothstep's own steepest step (measured 2.3x at the start of the ramp).
+    for (let i = 1; i < steps.length; i++) {
+      expect(steps[i] / Math.max(steps[i - 1], 1e-9)).toBeLessThan(2.5)
+    }
   })
 })
 

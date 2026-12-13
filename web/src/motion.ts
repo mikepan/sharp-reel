@@ -126,6 +126,25 @@ export function speedProfile(n: number, rampFrames: number, ratio: number): Floa
   return out
 }
 
+/**
+ * Angular speeds for the opening lead-in, in drift-speed units.
+ *
+ * The whip ramps 1 -> `ratio` and then holds at `ratio` into the cut; the lead-in
+ * is that ramp *reversed*, so the incoming scene enters at the speed the outgoing
+ * one left and decelerates into the drift. Reversing the profile's tail instead
+ * would mirror the constant-speed hold, which stops dead at the drift.
+ */
+export function leadInSpeeds(frames: number, ratio: number): Float64Array {
+  const out = new Float64Array(Math.max(1, frames))
+  const denom = Math.max(1, out.length - 1)
+  for (let i = 0; i < out.length; i++) {
+    const w = out.length === 1 ? 1 : i / denom
+    const ease = w * w * (3 - 2 * w)
+    out[i] = 1 + (ratio - 1) * (1 - ease)
+  }
+  return out
+}
+
 function cumulative(values: Float64Array): Float64Array {
   const out = new Float64Array(values.length)
   let sum = 0
@@ -185,19 +204,20 @@ export function buildTrajectory(scene: SceneConstants, shot: ShotSettings): Traj
   const rest = Math.max(2, frames - introFrames)
   const whipFrames = Math.max(1, Math.round(clamp(shot.whip_s, 0, SHOT_LIMITS.whip_s[1]) * FPS_REF))
 
-  const profile = speedProfile(rest, whipFrames, Math.max(1, shot.whip_ratio))
+  const ratio = Math.max(1, shot.whip_ratio)
+  const profile = speedProfile(rest, whipFrames, ratio)
   let sweep = cumulative(profile)
   const last = sweep[sweep.length - 1] || 1
+  // Angular scale that turns a speed in drift units into an angle for this sweep.
+  const angularScale = total / last
   for (let i = 0; i < sweep.length; i++) sweep[i] = (sweep[i] / last) * total
 
   if (introFrames > 0) {
-    // Mirror of the whip, reversed and decelerating into the drift.
-    const tail = new Float64Array(introFrames)
-    for (let i = 0; i < introFrames; i++) tail[i] = profile[profile.length - 1 - i]
-    const introSpan = sweep[rest - 1] - sweep[Math.max(0, rest - 1 - introFrames)]
-    const intro = cumulative(tail)
+    // Mirror of the whip ramp, at the same angular scale, so the junction meets the
+    // drift at exactly the drift speed instead of dropping from the whip speed.
+    const intro = cumulative(leadInSpeeds(introFrames, ratio))
     const end = intro[intro.length - 1] || 1
-    for (let i = 0; i < intro.length; i++) intro[i] = (intro[i] / end) * introSpan - introSpan
+    for (let i = 0; i < intro.length; i++) intro[i] = (intro[i] - end) * angularScale
     const merged = new Float64Array(intro.length + sweep.length)
     merged.set(intro, 0)
     merged.set(sweep, intro.length)
