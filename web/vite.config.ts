@@ -1,5 +1,7 @@
 import { defineConfig, loadEnv } from 'vite'
 
+import { gsplatThreadedPack } from './vite-plugin-gsplat-thread'
+
 // The Python server owns /api and the built assets; this dev server only
 // proxies so `npm run dev` can hot-reload against a live backend.
 export default defineConfig(({ mode }) => {
@@ -9,6 +11,9 @@ export default defineConfig(({ mode }) => {
 
   return {
     base: './',
+    plugins: [gsplatThreadedPack()],
+    // Serve gsplat through the normal pipeline so the patch applies in dev too.
+    optimizeDeps: { exclude: ['gsplat'] },
     server: {
       port: 5173,
       strictPort: false,
