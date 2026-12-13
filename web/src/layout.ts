@@ -1,36 +1,25 @@
-/** Pure layout helpers for fitting one image into a viewport without cropping. */
-
-export interface Size {
-  width: number
-  height: number
-}
+/** Pure layout helpers for mapping a scene image onto the viewer surface. */
 
 /**
- * Largest box with the source aspect that fits inside `maxWidth` x `maxHeight`.
+ * Uniform source-pixel -> viewer-pixel scale that makes the source cover the viewer.
  *
- * The reel renders every scene on its own canvas, so a crossfade never has to force
- * two differently shaped images into a single shared frame. Each stage asks this
- * helper for its own letterbox size instead.
+ * The viewer is the whole window, so there is no letterbox: a source whose aspect
+ * differs from the window is scaled up until it covers both axes and the overflow is
+ * cropped. The crop comes from the projection's focal length alone (the principal
+ * point stays centred), so the cropped-away part of the source is never rasterised:
+ * the drawing buffer is exactly the pixels the window can show.
+ *
+ * Both axes share one scale, so the image is never stretched.
  */
-export function containSize(
+export function coverScale(
   sourceWidth: number,
   sourceHeight: number,
-  maxWidth: number,
-  maxHeight: number,
-): Size {
-  const sourceAspect = Math.max(1, sourceWidth) / Math.max(1, sourceHeight)
-  const maxW = Math.max(2, maxWidth)
-  const maxH = Math.max(2, maxHeight)
-
-  let width = maxW
-  let height = width / sourceAspect
-  if (height > maxH) {
-    height = maxH
-    width = height * sourceAspect
-  }
-
-  return {
-    width: Math.max(2, Math.round(width)),
-    height: Math.max(2, Math.round(height)),
-  }
+  viewerWidth: number,
+  viewerHeight: number,
+): number {
+  const sourceW = Math.max(1, sourceWidth)
+  const sourceH = Math.max(1, sourceHeight)
+  const viewerW = Math.max(1, viewerWidth)
+  const viewerH = Math.max(1, viewerHeight)
+  return Math.max(viewerW / sourceW, viewerH / sourceH)
 }

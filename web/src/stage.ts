@@ -25,7 +25,7 @@ import { installDepthIndexUpload } from './depth-upload'
 import type { GrainSettings } from './grain'
 import { GrainPass } from './grain-pass'
 import { patchGsplatPrograms } from './gsplat-patches'
-import { containSize } from './layout'
+import { coverScale } from './layout'
 import { buildTrajectory, type ShotSettings, type Sway, type Trajectory } from './motion'
 import { splatDecoder } from './splat-decode'
 
@@ -42,7 +42,7 @@ const SORT_REQUEST_RETRY_MS = 250
  * What the renderer clears to. It is only visible when the camera leaves the splat
  * field's view cone — the whip at the end of a shot, before the crossfade lands — so
  * it is a soft grey instead of black: the brief overrun reads as a light wipe rather
- * than a dark flash. The letterbox around the canvas stays black.
+ * than a dark flash.
  */
 const BACKDROP = new Color32(64, 64, 64, 255)
 
@@ -374,25 +374,22 @@ export class Stage {
   }
 
   /**
-   * Letterbox this scene into the stage, preserving its own pixel aspect.
+   * Make this stage the whole viewer and cover it with the scene.
    *
-   * Each stage owns its canvas, so a crossfade can show a landscape and a portrait
-   * scene at the same time without either one being stretched into the other's box.
+   * Every stage owns its canvas, so both sides of a crossfade fill the window; each
+   * scene scales itself to cover that surface (cropping its overflow) instead of
+   * letterboxing into a shape of its own. The CSS box is set from the same numbers
+   * that size the drawing buffer, so the buffer is exactly the window at the chosen
+   * render scale — no pixels are rendered for area the window cannot show.
    */
   fit(containerWidth: number, containerHeight: number, dpr: number): void {
     if (!this.meta) return
-    const { width, height } = containSize(
-      this.meta.width,
-      this.meta.height,
-      containerWidth,
-      containerHeight,
-    )
-    this.canvas.style.width = `${width}px`
-    this.canvas.style.height = `${height}px`
-    this.resize(width, height, dpr)
+    this.canvas.style.width = `${containerWidth}px`
+    this.canvas.style.height = `${containerHeight}px`
+    this.resize(containerWidth, containerHeight, dpr)
   }
 
-  /** Size the pixel buffer from this stage's own CSS box; intrinsics follow the scene. */
+  /** Size the pixel buffer from this stage's CSS box (the window); intrinsics cover the scene. */
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
     this.cssWidth = cssWidth
     this.cssHeight = cssHeight
@@ -403,7 +400,12 @@ export class Stage {
     const pixelHeight = Math.max(2, Math.round(cssHeight * dpr * this.quality))
 
     // Intrinsics first: setSize re-uploads the projection built from fx/fy.
-    const fx = this.meta.f_px * (pixelHeight / this.meta.height)
+    // The canvas is the window, but the scene keeps its own aspect, so cover the
+    // buffer: the tighter axis matches exactly and the other overflows the viewport.
+    // A centred crop needs no principal-point offset — only a longer focal — and the
+    // overflow is clipped, never rasterised, so the GPU shades exactly what is seen.
+    const scale = coverScale(this.meta.width, this.meta.height, pixelWidth, pixelHeight)
+    const fx = this.meta.f_px * scale
     const fy = fx
     const focalChanged = fx !== this.camera.data.fx || fy !== this.camera.data.fy
     this.camera.data.fx = fx
@@ -491,9 +493,9 @@ export class Stage {
    * not `focal`. Resizing the drawing buffer therefore shrank the projection
    * while splats kept the old pixel size — they grew relative to the image.
    *
-   * `fx`/`fy` only change with the drawing-buffer height, so upload the uniform
-   * when the program or the size changes instead of looking it up and re-sending
-   * it on every frame.
+   * `fx`/`fy` only change when the drawing-buffer size (or render scale) changes,
+   * so upload the uniform when the program or the size changes instead of looking
+   * it up and re-sending it on every frame.
    */
   private syncFocal(): void {
     const program = this.renderer.renderProgram

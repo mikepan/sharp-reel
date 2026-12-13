@@ -19,6 +19,7 @@ import { AdaptiveScale } from './adaptive-scale'
 import type { GrainSettings } from './grain'
 import { halfRefreshTarget } from './refresh-rate'
 import { api, fetchSplat, type SceneInfo, type SceneMeta } from './api'
+import { coverScale } from './layout'
 import {
   crossfadeSeconds,
   DEFAULT_SHOT,
@@ -811,11 +812,12 @@ export class Reel {
   }
 
   private resize(): void {
-    // The frame is the whole stage. Every scene is letterboxed onto its own canvas
-    // from its own metadata, so incoming and outgoing shots can have different
-    // aspect ratios without either one being stretched during the crossfade.
-    const stageWidth = this.frame.parentElement?.clientWidth || window.innerWidth
-    const stageHeight = this.frame.parentElement?.clientHeight || window.innerHeight
+    // The viewer is the window. Every stage's canvas fills it and each scene covers
+    // that surface from its own metadata, so incoming and outgoing shots can have
+    // different aspect ratios without either being stretched or letterboxed during
+    // the crossfade — and each renders exactly the pixels the window can show.
+    const stageWidth = this.frame.clientWidth || window.innerWidth
+    const stageHeight = this.frame.clientHeight || window.innerHeight
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     for (const stage of this.stages) stage.fit(stageWidth, stageHeight, dpr)
     // Resizing a canvas throws away its contents, even while paused.
@@ -833,7 +835,13 @@ export class Reel {
       view: pose?.view ?? null,
       quaternion: pose?.quaternion ?? null,
       fx: this.current.canvas.width > 0 && this.current.meta
-        ? this.current.meta.f_px * (this.current.canvas.height / this.current.meta.height)
+        ? this.current.meta.f_px *
+          coverScale(
+            this.current.meta.width,
+            this.current.meta.height,
+            this.current.canvas.width,
+            this.current.canvas.height,
+          )
         : null,
       canvas: [this.current.canvas.width, this.current.canvas.height],
       frame: [this.frame.clientWidth, this.frame.clientHeight],
