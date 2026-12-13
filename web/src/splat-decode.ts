@@ -1,18 +1,14 @@
 /**
  * `.splat` decoder running off the main thread.
  *
- * gsplat.js' own `SplatData.Deserialize` walks 1.18 M records on whatever thread
- * calls it (~100-200 ms). The reel installs the next scene while the current one is
- * still playing, so that work has to happen in a worker.
- *
- * Layout decoded here (32 bytes per splat):
- *   0..11  position  f32x3
- *   12..23 scale     f32x3
- *   24..27 colour    u8x4 (rgba)
- *   28..31 rotation  u8x4 (w,x,y,z as q*128+128)
+ * The server streams a gzipped quantised payload; the worker decompresses and
+ * expands it into the typed arrays gsplat uploads, so the server never decodes
+ * anything. gsplat's own `SplatData.Deserialize` would otherwise walk 1.18 M
+ * records on the calling thread, and the reel installs the next scene while the
+ * current one still plays.
  */
 
-export interface DecodedSplat {
+export interface DecodedBuffers {
   count: number
   positions: ArrayBuffer
   rotations: ArrayBuffer
@@ -20,7 +16,7 @@ export interface DecodedSplat {
   colors: ArrayBuffer
 }
 
-interface WorkerReply extends DecodedSplat {
+interface WorkerReply extends DecodedBuffers {
   id: number
   error?: string
 }
@@ -30,7 +26,7 @@ export class SplatDecoder {
   private nextId = 1
   private readonly pending = new Map<
     number,
-    { resolve: (value: DecodedSplat) => void; reject: (error: Error) => void }
+    { resolve: (value: DecodedBuffers) => void; reject: (error: Error) => void }
   >()
   private broken = false
 
@@ -38,8 +34,8 @@ export class SplatDecoder {
     return !this.broken
   }
 
-  /** Decode a `.splat` payload. The input buffer is transferred and left detached. */
-  decode(buffer: ArrayBuffer): Promise<DecodedSplat> {
+  /** Decode a payload. The input buffer is transferred and left detached. */
+  decode(buffer: ArrayBuffer): Promise<DecodedBuffers> {
     if (this.broken) return Promise.reject(new Error('splat decoder unavailable'))
     if (!this.worker) {
       try {
@@ -53,7 +49,7 @@ export class SplatDecoder {
     }
 
     const id = this.nextId++
-    return new Promise<DecodedSplat>((resolve, reject) => {
+    return new Promise<DecodedBuffers>((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
       this.worker?.postMessage({ id, buffer }, [buffer])
     })

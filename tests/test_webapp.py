@@ -6,12 +6,14 @@ generator, so they run in a couple of seconds on any machine.
 
 from __future__ import annotations
 
+import gzip
 import math
 
 import pytest
 import torch
 from PIL import Image
 from sharp.utils.gaussians import Gaussians3D, SceneMetaData
+from webapp import splat_codec
 from webapp.cache import CacheManager, ImageSource, sha256_file
 from webapp.motion import scene_motion_constants
 from webapp.splat import BYTES_PER_SPLAT, SPLAT_DTYPE, describe_splat_payload, splat_to_bytes
@@ -129,7 +131,12 @@ def test_cache_build_writes_expected_files(tmp_path):
     meta = manager.build(source)
 
     assert calls == [source.path]
-    assert (manager.splat_path(source.key)).stat().st_size == 48 * BYTES_PER_SPLAT
+    stored = manager.splat_path(source.key)
+    assert stored.name == "splat.qspl"
+    assert stored.stat().st_size < 48 * BYTES_PER_SPLAT
+    assert meta["stored_bytes"] == stored.stat().st_size
+    assert meta["splat_bytes"] == 48 * BYTES_PER_SPLAT
+    assert len(splat_codec.decode_gzip(stored.read_bytes())) == 48
     assert meta["splats"] == 48
     assert meta["width"] == 3000 and meta["height"] == 2004
     assert meta["f_px"] == pytest.approx(1000.0)
@@ -194,6 +201,42 @@ def test_corrupt_entry_is_rebuilt(tmp_path):
     assert manager.meta(source.key) is None
     manager.build(source)
     assert len(calls) == 2
+
+
+def test_splat_endpoint_serves_quantised_payload(tmp_path):
+    from fastapi.testclient import TestClient
+    from webapp.server import Settings, create_app
+
+    manager = _make_manager(
+        tmp_path, lambda path: (make_gaussians(8), SceneMetaData(500.0, (640, 480), "linearRGB"))
+    )
+    source = manager.sources()[0]
+    manager.build(source)
+
+    settings = Settings(
+        input_dir=manager.input_dir,
+        cache_dir=manager.root,
+        legacy_ply_dir=None,
+        prefer_legacy=False,
+        warm=False,
+        device="cpu",
+        web_dist=tmp_path / "dist",
+    )
+    with TestClient(create_app(settings)) as client:
+        response = client.get(f"/api/scenes/{source.key}/splat")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert response.headers["X-Splat-Count"] == "8"
+        # The body is the stored gzip payload, i.e. the browser decodes it.
+        assert len(response.content) == manager.splat_path(source.key).stat().st_size
+        records = splat_codec.decode_gzip(response.content)
+        assert len(records) == 8
+        assert gzip.decompress(response.content)[:4] == splat_codec.MAGIC
+
+        # Immutable caching works off the stored file.
+        etag = response.headers["etag"]
+        cached = client.get(f"/api/scenes/{source.key}/splat", headers={"if-none-match": etag})
+        assert cached.status_code == 304
 
 
 def test_manifest_reports_ready_state(tmp_path):

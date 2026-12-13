@@ -335,31 +335,23 @@ def create_app(settings: Settings) -> FastAPI:
 
     # ---------------------------------------------------------------- assets
     @app.get("/api/scenes/{key}/splat")
-    def scene_splat(key: str, request: Request, limit: int | None = None) -> Response:
+    def scene_splat(key: str, request: Request) -> Response:
         state = state_of(request)
         meta = state.cache.meta(key)
         if meta is None:
             raise HTTPException(status_code=404, detail="scene not built yet")
-        path = state.cache.splat_path(key)
-        size = path.stat().st_size
-        etag = f'"{key}-{size}"'
+        stored = state.cache.splat_path(key)
+        stat = stored.stat()
+        etag = f'"{key}-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
         headers = {
             "ETag": etag,
             "Cache-Control": "public, max-age=31536000, immutable",
             "Content-Type": "application/octet-stream",
+            "X-Splat-Count": str(int(meta["splats"])),
         }
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers=headers)
-        if limit is not None:
-            if limit <= 0:
-                raise HTTPException(status_code=400, detail="limit must be positive")
-            count = max(1, min(int(limit), size // BYTES_PER_SPLAT))
-            with path.open("rb") as handle:
-                payload = handle.read(count * BYTES_PER_SPLAT)
-            headers["X-Splat-Count"] = str(count)
-            return Response(content=payload, headers=headers)
-        headers["X-Splat-Count"] = str(size // BYTES_PER_SPLAT)
-        return FileResponse(path, headers=headers)
+        return FileResponse(stored, headers=headers)
 
     # ---------------------------------------------------------------- control
     @app.post("/api/rescan")

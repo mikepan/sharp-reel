@@ -3,13 +3,16 @@
 Layout::
 
     cache/<key>/meta.json      commit marker, written last
-    cache/<key>/splat.bin      32 bytes per splat, opacity-sorted
+    cache/<key>/splat.qspl     quantised payload, gzip-compressed
 
 * ``key = "v<CACHE_VERSION>-<sha256(image)[:16]>"`` so renames/reorders never
   invalidate but edits and re-encodes do.
 * A directory without ``meta.json`` is treated as absent (interrupted build).
 * Existing ``out/input_run/*.ply`` outputs are ingested instead of re-running
   the network, so the first start needs no GPU at all.
+* The stored payload is never decoded by the server: it is streamed as-is and
+  the browser's worker expands it (see :mod:`webapp.splat_codec` and
+  ``web/src/splat-payload.ts``).
 """
 
 from __future__ import annotations
@@ -25,8 +28,9 @@ from typing import Callable, Iterable
 
 from sharp.utils.gaussians import Gaussians3D, SceneMetaData, load_ply
 
+from . import splat_codec
 from .motion import SHOT_DEFAULTS, scene_motion_constants
-from .splat import BYTES_PER_SPLAT, splat_to_bytes
+from .splat import BYTES_PER_SPLAT, gaussians_to_splat
 
 LOGGER = logging.getLogger(__name__)
 
@@ -168,21 +172,29 @@ class CacheManager:
         return self.root / key
 
     def splat_path(self, key: str) -> Path:
-        return self.entry_dir(key) / "splat.bin"
+        """The stored payload file for an entry."""
+        return self.entry_dir(key) / "splat.qspl"
 
     def meta(self, key: str) -> dict | None:
         """Read metadata, or ``None`` when the entry is missing/incomplete."""
         path = self.entry_dir(key) / "meta.json"
-        splat = self.splat_path(key)
-        if not path.exists() or not splat.exists():
+        stored = self.splat_path(key)
+        if not path.exists() or not stored.exists():
             return None
         try:
             meta = json.loads(path.read_text("utf-8"))
         except (OSError, ValueError):
             return None
-        if meta.get("splat_bytes") != splat.stat().st_size:
+        try:
+            expected = int(meta["splats"]) * BYTES_PER_SPLAT
+        except (KeyError, TypeError, ValueError):
+            return None
+        if int(meta.get("splat_bytes", -1)) != expected:
+            return None
+        if int(meta.get("stored_bytes", -1)) != stored.stat().st_size:
             return None
         return meta
+
 
     def status(self, key: str) -> dict:
         status = self._status.get(key)
@@ -301,11 +313,12 @@ class CacheManager:
 
         timings = dict(prepared.timings)
         phase = time.perf_counter()
-        payload = splat_to_bytes(prepared.gaussians)
-        timings["convert"] = time.perf_counter() - phase
-        count = len(payload) // BYTES_PER_SPLAT
+        records = gaussians_to_splat(prepared.gaussians)
+        count = len(records)
         if count == 0:
             raise RuntimeError(f"no gaussians produced for {src.path}")
+        payload = splat_codec.encode_gzip(records)
+        timings["convert"] = time.perf_counter() - phase
         self._write_bytes(self.splat_path(src.key), payload)
 
         status.progress = 0.8
@@ -323,7 +336,9 @@ class CacheManager:
             "sha256": src.sha256,
             "origin": prepared.origin,
             "splats": count,
-            "splat_bytes": len(payload),
+            "splat_bytes": count * BYTES_PER_SPLAT,
+            "stored_bytes": len(payload),
+            "splat_format": splat_codec.CODEC_NAME,
             "color_space": "sRGB",
             **constants,
             "shot": SHOT_DEFAULTS,

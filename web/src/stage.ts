@@ -11,7 +11,6 @@
 import {
   Camera,
   Color32,
-  Loader,
   Quaternion,
   Scene,
   Splat,
@@ -153,29 +152,21 @@ export class Stage {
     if (this.installs++ > 0) this.recycleRenderer()
     this.clear()
 
-    let splat: Splat | null = null
-    try {
-      const decoded = await splatDecoder.decode(buffer)
-      // A newer install started while we were decoding; drop this one.
-      if (generation !== this.installGeneration) return
-      const data = new SplatData(
-        decoded.count,
-        new Float32Array(decoded.positions),
-        new Float32Array(decoded.rotations),
-        new Float32Array(decoded.scales),
-        new Uint8Array(decoded.colors),
-      )
-      splat = new Splat()
-      ;(splat as unknown as { _data: SplatData })._data = data
-      // Defensive: never leave a second splat in the scene, or RenderData renders both.
-      this.detachAll()
-      this.scene.addObject(splat)
-    } catch (error) {
-      if (buffer.byteLength === 0) throw error
-      // Decoder unavailable (or failed before transferring): decode inline instead.
-      this.detachAll()
-      splat = Loader.LoadFromArrayBuffer(buffer, this.scene)
-    }
+    const decoded = await splatDecoder.decode(buffer)
+    // A newer install started while we were decoding; drop this one.
+    if (generation !== this.installGeneration) return
+    const data = new SplatData(
+      decoded.count,
+      new Float32Array(decoded.positions),
+      new Float32Array(decoded.rotations),
+      new Float32Array(decoded.scales),
+      new Uint8Array(decoded.colors),
+    )
+    const splat = new Splat()
+    ;(splat as unknown as { _data: SplatData })._data = data
+    // Defensive: never leave a second splat in the scene, or RenderData renders both.
+    this.detachAll()
+    this.scene.addObject(splat)
 
     this.splat = splat
     // The previous ordering is not valid for the new set; wait for a fresh sort.
