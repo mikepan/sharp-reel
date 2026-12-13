@@ -1,6 +1,4 @@
-# Realtime Mono to 3D Photoreel using Gaussian Splats
-
-**sharp-reel** — a web-first fork with a realtime splat viewer, a debug reference renderer, and Windows/CUDA tooling.
+# Sharp Reel —  Turn ordinary 2D photos to a 3D slideshow
 
 > **About this fork.** This repository is a fork of Apple's
 > [apple-aiml-research/ml-sharp](https://github.com/apple-aiml-research/ml-sharp).
@@ -9,14 +7,16 @@
 > non-commercial research use). This fork adds a realtime browser viewer, a faster inference
 > stack, and Windows/CUDA setup notes. Those additions are distributed under the same Apple license.
 
-## Features
+## Demo
+https://github.com/user-attachments/assets/8bbb441c-6c60-4dc8-878b-1a21b073d838
 
-| Area | What changed |
+## Features
+| Feature | What it does for you |
 | --- | --- |
-| **Live web reel** | `webapp/` (FastAPI) + `web/` (Vite/TypeScript/gsplat.js) stream cached `.splat` payloads and play the camera move in the browser in real time — no server rasterisation or video encoding. See [Live web reel](#live-web-reel). |
-| **Reference renderer** | `scripts/render_reference.py` renders a single CUDA still at a chosen axis/`u`, so browser output can be compared against the offline rasteriser. |
-| **Windows support** | CUDA 13.2 `torch` wheels via `pyproject.toml`, an idempotent `gsplat` patch/build script, and `run-web.bat` to start the reel. |
-| **Faster** | Chunked GPU float32 SVD, vectorised quaternion conversion and structured-array `.ply` writing (about 7.7× faster end to end). Can process a 12MP photo into Gsplats in less than 1s on a 4090. |
+| **Live 3D reel** | Drop in photos and watch each one become a 3D scene that moves in the browser in real time at 60 fps. Nothing is pre-rendered or exported as video, so it starts playing within a second |
+| **Works on Windows** | One setup script handles the GPU toolchain for you; after that, a single command starts the reel. |
+| **Fast** | A 12 MP photo becomes a 3D scene in under a second on an RTX 4090 |
+
 
 ## Getting started
 
